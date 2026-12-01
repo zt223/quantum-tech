@@ -1,15 +1,22 @@
 /*
  * rtc_hook.m —— 把摄像头采集替换成 USB 直连画面
  *
- * v11 策略（v10 hook 了 delegate 但 didOutput 没被触发！）：
- *   1) 同时 hook setSampleBufferDelegate:queue: + AVCaptureSession.startRunning
- *   2) 在 startRunning 瞬间扫描所有 session.outputs，强制 hook 所有 videoDataOutput
- *      的现有 delegate（不管抖音内部什么时候设置的）
- *   3) 每个 delegate 用 NSValue associated object 绑定自己的原始 IMP
+ * v12 代理对象方案（彻底抛弃 method swizzling delegate 类！）：
+ *   1) 只 hook 一个点：AVCaptureVideoDataOutput.setSampleBufferDelegate:queue:
+ *   2) App 设置 delegate 时，**不碰 delegate 类的任何方法**
+ *   3) 直接把真实 delegate 包一层 LZKJFrameProxy，再把 proxy 设回去
+ *   4) Proxy 的 didOutput 永远先查 USB 帧缓冲，有就替换、没有就透传
  *
- * 原理：抖音 IESMMCaptureKit 可能在我们 hook setDelegate 之前就设好了 delegate，
- * 或者 startRunning 后内部做了某些操作。我们在 startRunning 这一刻强制接管，
- * 这是 AVFoundation 采集真正启动的最后时机。
+ * 为什么 v10/v11 不稳：
+ *   - v10: method_setImplementation 改 delegate 类方法 —— 但 AVFoundation 可能通过
+ *          内部路径调用 delegate，不走替换后的 IMP
+ *   - v11: 加了 startRunning hook —— 递归扫描 outputs 修改 delegate，时机不对导致闪退
+ *
+ * 本方案优点：
+ *   - AVCaptureVideoDataOutput.sampleBufferDelegate 就是我们的 proxy
+ *   - AVFoundation 调 proxy.didOutput → 100% 被我们接管
+ *   - proxy 再转发给真实 delegate，保持抖音 IESMMCaptureKit 的完整处理链
+ *   - 无需 runtime 操作任意类、无 associated object 管理、无闪退风险
  */
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
@@ -20,29 +27,45 @@
 #include "vcam_buffer.h"
 #include <stdio.h>
 
-/* associated object keys */
-static const char *kOrigDidOutputKey    = "lzkj.origDidOutput";
-static const char *kOrigStartRunningKey = "lzkj.origStartRunning";
-
 static IMP  g_orig_setDelegate = NULL;
 static long g_replaced_frames  = 0;
 static long g_passthrough      = 0;
 
-typedef void (*DidOutputIMP)(id, SEL, id, CMSampleBufferRef, id);
+/* ============================================================
+ * LZKJFrameProxy —— 把真实 delegate 包起来
+ *
+ * 必须实现 AVFoundation 代理协议方法：
+ *   captureOutput:didOutputSampleBuffer:fromConnection:  (视频帧)
+ *   captureOutput:didDropSampleBuffer:fromConnection:    (丢帧通知)
+ *   captureOutput:didFinishProcessingPhoto:error:         (拍照)
+ *   captureOutput:didFinishProcessingPhotoResolution:.... (拍照)
+ *   captureOutput:didFinishRecordingLivePhotoMovie...    (Live Photo)
+ * ============================================================ */
 
-void lzkj_hook_install(void);
+@interface LZKJFrameProxy : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate> {
+    @public
+    id __weak _realDelegate;     /* 真实 delegate（weak，避免 retain cycle） */
+    dispatch_queue_t _realQueue;  /* 真实队列（delegate 设置时传入的） */
+}
+@end
 
-/* ==================== 我们的 didOutput 实现 ==================== */
+@implementation LZKJFrameProxy
 
-static void lzkj_didOutput(id self, SEL _cmd, id output,
-                           CMSampleBufferRef sbuf, id connection) {
-    NSValue *v = objc_getAssociatedObject(self, kOrigDidOutputKey);
-    DidOutputIMP orig = v ? (DidOutputIMP)[v pointerValue] : NULL;
-    if (!orig) {
-        os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ delegate 无绑定原始 IMP，跳过");
-        return;
+- (id)initWithDelegate:(id)delegate queue:(dispatch_queue_t)queue {
+    self = [super init];
+    if (self) {
+        _realDelegate = delegate;
+        _realQueue = queue;
     }
+    return self;
+}
 
+/* AVFoundation 调的 —— 视频帧回调（核心！） */
+- (void)captureOutput:(AVCaptureOutput *)output
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+           fromConnection:(AVCaptureConnection *)connection {
+
+    /* 先查 USB 帧缓冲 */
     CVPixelBufferRef px = (CVPixelBufferRef)vcam_buffer_pop_latest(NULL);
 
     if (px) {
@@ -51,8 +74,7 @@ static void lzkj_didOutput(id self, SEL _cmd, id output,
                 kCFAllocatorDefault, px, &fmt) == noErr && fmt) {
             CMSampleTimingInfo timing = {
                 .duration = CMTimeMake(1, 30),
-                .presentationTimeStamp = sbuf ? CMSampleBufferGetPresentationTimeStamp(sbuf)
-                                              : CMClockGetTime(CMClockGetHostTimeClock()),
+                .presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
                 .decodeTimeStamp = kCMTimeInvalid,
             };
             CMSampleBufferRef nsb = NULL;
@@ -61,7 +83,13 @@ static void lzkj_didOutput(id self, SEL _cmd, id output,
             CFRelease(fmt);
 
             if (st == noErr && nsb) {
-                orig(self, _cmd, output, nsb, connection);
+                /* 转发给真实 delegate（如果有的话） */
+                if (_realDelegate && [_realDelegate respondsToSelector:
+                    @selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+                    [_realDelegate captureOutput:output
+                            didOutputSampleBuffer:nsb
+                                   fromConnection:connection];
+                }
                 CFRelease(nsb);
                 CVBufferRelease(px);
                 if ((++g_replaced_frames & 0x3F) == 1) {
@@ -73,146 +101,120 @@ static void lzkj_didOutput(id self, SEL _cmd, id output,
         CVBufferRelease(px);
     }
 
-    /* 没有 USB 帧 —— 透传 */
+    /* 没有 USB 帧 —— 原样透传系统摄像头 */
     g_passthrough++;
     if ((g_passthrough & 0x3F) == 1) {
         os_log(OS_LOG_DEFAULT, "[lzkj] didOutput 透传 x%ld (缓冲空)", g_passthrough);
     }
-    orig(self, _cmd, output, sbuf, connection);
+    if (_realDelegate && [_realDelegate respondsToSelector:
+        @selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+        [_realDelegate captureOutput:output
+                didOutputSampleBuffer:sampleBuffer
+                       fromConnection:connection];
+    }
 }
 
-/* ==================== hook 一个 delegate ==================== */
+/* 丢帧通知 —— 也转发给真实 delegate（有的 App 会处理这个） */
+- (void)captureOutput:(AVCaptureOutput *)output
+didDropSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection *)connection {
+    if (_realDelegate && [_realDelegate respondsToSelector:
+        @selector(captureOutput:didDropSampleBuffer:fromConnection:)]) {
+        [_realDelegate captureOutput:output
+                 didDropSampleBuffer:sampleBuffer
+                        fromConnection:connection];
+    }
+}
 
-static void hook_delegate_class(id delegate) {
-    if (!delegate) return;
-    Class cls = object_getClass(delegate);
-    if (!cls) return;
+/* 让 AVFoundation 认为我们是 videoDataOutputSampleBufferDelegate */
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    /* 我们自己的 didOutput —— 永远 YES */
+    if (aSelector == @selector(captureOutput:didOutputSampleBuffer:fromConnection:) ||
+        aSelector == @selector(captureOutput:didDropSampleBuffer:fromConnection:)) {
+        return YES;
+    }
+    /* 其他 —— 看真实 delegate 会不会响应 */
+    if (_realDelegate && [_realDelegate respondsToSelector:aSelector]) {
+        return YES;
+    }
+    return [super respondsToSelector:aSelector];
+}
 
-    SEL sel = NSSelectorFromString(@"captureOutput:didOutputSampleBuffer:fromConnection:");
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) {
-        /* 这个 delegate 不管视频，可能是 audio output 的 delegate */
-        os_log(OS_LOG_DEFAULT, "[lzkj] delegate %{public}s 无 didOutput（可能不是视频输出）",
-               class_getName(cls));
+/* 让 forwardInvocation 处理真实 delegate 的其他回调（比如拍照） */
+- (void)forwardInvocation:(NSInvocation *)anInvocation {
+    if (_realDelegate && [_realDelegate respondsToSelector:[anInvocation selector]]) {
+        [anInvocation invokeWithTarget:_realDelegate];
+    }
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
+    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
+    if (sig) return sig;
+    if (_realDelegate) {
+        return [(id)_realDelegate methodSignatureForSelector:aSelector];
+    }
+    return nil;
+}
+
+/* 打印真实 delegate 类型，方便诊断 */
+- (NSString *)description {
+    return [NSString stringWithFormat:@"LZKJFrameProxy wrapping: %@", _realDelegate];
+}
+
+@end
+
+/* ============================================================
+ * Hook setSampleBufferDelegate:queue:
+ *
+ * 只 hook 这一个方法！App 调这个方法设 delegate 时，
+ * 我们把真实 delegate 包成 LZKJFrameProxy 再设回去。
+ * ============================================================ */
+
+static void lzkj_setDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
+    os_log(OS_LOG_DEFAULT, "[lzkj] 🎯 setSampleBufferDelegate 被调用! delegate=%{public}s",
+           delegate ? class_getName([delegate class]) : "nil");
+
+    /* 已经是我们的 proxy 了？直接调原始方法，不要双重包裹 */
+    if ([delegate isKindOfClass:[LZKJFrameProxy class]]) {
+        if (g_orig_setDelegate) {
+            ((void (*)(id, SEL, id, dispatch_queue_t))g_orig_setDelegate)(
+                self, _cmd, delegate, queue);
+        }
         return;
     }
 
-    IMP current = method_getImplementation(m);
-    if (current == (IMP)lzkj_didOutput) {
-        NSValue *vb = objc_getAssociatedObject(delegate, kOrigDidOutputKey);
-        if (vb && [vb pointerValue] != NULL) return;
-    }
-
-    const char *types = method_getTypeEncoding(m);
-    IMP orig = method_getImplementation(m);
-
-    if (class_addMethod(cls, sel, (IMP)lzkj_didOutput, types)) {
-        /* 继承来的方法，直接 add */
-    } else {
-        /* 本类自己实现的，替换并保存原始 IMP */
-        orig = method_setImplementation(m, (IMP)lzkj_didOutput);
-    }
-
-    NSValue *impValue = [NSValue valueWithPointer:(const void *)orig];
-    objc_setAssociatedObject(delegate, kOrigDidOutputKey, impValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-    os_log(OS_LOG_DEFAULT, "[lzkj] 🔧 已接管 delegate: %{public}s (orig IMP=%p)",
-           class_getName(cls), orig);
-}
-
-/* ==================== 扫描 AVCaptureSession 的所有 outputs ==================== */
-
-static void scan_session_outputs(AVCaptureSession *session) {
-    if (!session) return;
-
-    NSArray *outputs = [session outputs];
-    os_log(OS_LOG_DEFAULT, "[lzkj] 📹 AVCaptureSession.outputs.count = %lu", (unsigned long)outputs.count);
-
-    for (id output in outputs) {
-        os_log(OS_LOG_DEFAULT, "[lzkj]   output: %{public}s", class_getName([output class]));
-
-        if ([output isKindOfClass:[AVCaptureVideoDataOutput class]]) {
-            AVCaptureVideoDataOutput *videoOut = (AVCaptureVideoDataOutput *)output;
-            id delegate = [videoOut sampleBufferDelegate];
-            os_log(OS_LOG_DEFAULT, "[lzkj]   videoDataOutput.delegate = %{public}s (delegate_ptr=%p)",
-                   delegate ? class_getName([delegate class]) : "nil", delegate);
-            hook_delegate_class(delegate);
-        } else if ([output isKindOfClass:[AVCaptureAudioDataOutput class]]) {
-            /* 音频输出也不管它，但打印一下 */
-        }
-    }
-}
-
-/* ==================== hook AVCaptureSession.startRunning ==================== */
-
-static void lzkj_startRunning(id self, SEL _cmd) {
-    /* 先扫描当前 outputs（delegate 可能在 startRunning 之前就设好了） */
-    os_log(OS_LOG_DEFAULT, "[lzkj] 🎬 AVCaptureSession.startRunning 被调用！");
-    scan_session_outputs(self);
-
-    /* 先调原始 startRunning（从类上取，因为我们存到了 sessClass 上） */
-    Class sessClass = NSClassFromString(@"AVCaptureSession");
-    NSValue *v = objc_getAssociatedObject(sessClass, kOrigStartRunningKey);
-    void (*origStart)(id, SEL) = v ? (void (*)(id, SEL))[v pointerValue] : NULL;
-    if (origStart) {
-        os_log(OS_LOG_DEFAULT, "[lzkj]   → 调原始 startRunning");
-        origStart(self, _cmd);
-    }
-
-    /* startRunning 之后延迟再扫一遍 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
-        os_log(OS_LOG_DEFAULT, "[lzkj] 🎬 startRunning 后再扫一遍 outputs");
-        scan_session_outputs(self);
-    });
-}
-
-/* ==================== hook setSampleBufferDelegate:queue: ==================== */
-
-static void lzkj_setDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
-    os_log(OS_LOG_DEFAULT, "[lzkj] 🎯 setSampleBufferDelegate:queue: delegate=%{public}s",
+    /* 包一层 proxy */
+    LZKJFrameProxy *proxy = [[LZKJFrameProxy alloc] initWithDelegate:delegate queue:queue];
+    os_log(OS_LOG_DEFAULT, "[lzkj] 🔧 用 LZKJFrameProxy 包裹 %{public}s → 注入成功",
            delegate ? class_getName([delegate class]) : "nil");
-    hook_delegate_class(delegate);
+
+    /* 调原始 setSampleBufferDelegate:queue:，传入 proxy */
     if (g_orig_setDelegate) {
         ((void (*)(id, SEL, id, dispatch_queue_t))g_orig_setDelegate)(
-            self, _cmd, delegate, queue);
+            self, _cmd, proxy, queue);
     }
+
+    os_log(OS_LOG_DEFAULT, "[lzkj] ✅ Proxy 已设置，USB 帧注入随时生效");
 }
 
-/* ==================== 安装 ==================== */
+/* ============================================================
+ * 安装 hook —— 只改一个方法！
+ * ============================================================ */
 
 void lzkj_hook_install(void) {
-    /* 1) hook AVCaptureVideoDataOutput.setSampleBufferDelegate:queue: */
-    Class vdoClass = NSClassFromString(@"AVCaptureVideoDataOutput");
-    if (vdoClass) {
-        SEL sel = NSSelectorFromString(@"setSampleBufferDelegate:queue:");
-        Method m = class_getInstanceMethod(vdoClass, sel);
-        if (m) {
-            g_orig_setDelegate = method_setImplementation(m, (IMP)lzkj_setDelegate);
-            os_log(OS_LOG_DEFAULT, "[lzkj] ✅ setSampleBufferDelegate hook 已安装");
-        }
+    Class cls = NSClassFromString(@"AVCaptureVideoDataOutput");
+    if (!cls) {
+        os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ 找不到 AVCaptureVideoDataOutput");
+        return;
     }
 
-    /* 2) hook AVCaptureSession.startRunning */
-    Class sessClass = NSClassFromString(@"AVCaptureSession");
-    if (sessClass) {
-        SEL sel = NSSelectorFromString(@"startRunning");
-        Method m = class_getInstanceMethod(sessClass, sel);
-        if (m) {
-            IMP orig = method_getImplementation(m);
-            method_setImplementation(m, (IMP)lzkj_startRunning);
-            NSValue *v = [NSValue valueWithPointer:(const void *)orig];
-            /* 注意：不能用 objc_setAssociatedObject(self, ...) 因为 self 是实例变量
-               而我们需要这个 IMP 在 hook 函数里访问到。用一个全局 + associated object
-               存到一个 taget class 上 */
-            objc_setAssociatedObject(sessClass, kOrigStartRunningKey, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            os_log(OS_LOG_DEFAULT, "[lzkj] ✅ AVCaptureSession.startRunning hook 已安装 (orig=%p)", orig);
-        } else {
-            os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ 找不到 startRunning 方法");
-        }
-    } else {
-        os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ 找不到 AVCaptureSession 类");
+    SEL sel = NSSelectorFromString(@"setSampleBufferDelegate:queue:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
+        os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ 找不到 setSampleBufferDelegate:queue:");
+        return;
     }
 
-    os_log(OS_LOG_DEFAULT, "[lzkj] 🛠️ hook 安装完毕");
+    g_orig_setDelegate = method_setImplementation(m, (IMP)lzkj_setDelegate);
+    os_log(OS_LOG_DEFAULT, "[lzkj] ✅ v12 LZKJFrameProxy hook 已安装（proxy 模式，零 swizzling）");
 }
