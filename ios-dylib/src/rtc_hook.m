@@ -36,7 +36,8 @@ void lzkj_hook_install(void);
 static void lzkj_didOutput(id self, SEL _cmd, id output,
                            CMSampleBufferRef sbuf, id connection) {
     /* 从 self 上取出该对象自己的原始 IMP（不是全局！） */
-    DidOutputIMP orig = (DidOutputIMP)objc_getAssociatedObject(self, kOrigDidOutputKey);
+    NSValue *v = objc_getAssociatedObject(self, kOrigDidOutputKey);
+    DidOutputIMP orig = v ? (DidOutputIMP)[v pointerValue] : NULL;
     if (!orig) {
         /* 理论上不应该走到这里，防御性 fallback */
         os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ delegate 无绑定原始 IMP，跳过");
@@ -96,8 +97,8 @@ static void hook_delegate_class(id delegate) {
     IMP current = method_getImplementation(m);
     if (current == (IMP)lzkj_didOutput) {
         /* 已经换成我们的了 —— 但还是确保它有绑定原始 IMP */
-        DidOutputIMP bound = (DidOutputIMP)objc_getAssociatedObject(delegate, kOrigDidOutputKey);
-        if (bound) return;  // 已绑定，无需重复
+        NSValue *vb = objc_getAssociatedObject(delegate, kOrigDidOutputKey);
+        if (vb && [vb pointerValue] != NULL) return;  // 已绑定，无需重复
     }
 
     const char *types = method_getTypeEncoding(m);
@@ -112,9 +113,9 @@ static void hook_delegate_class(id delegate) {
         orig = method_setImplementation(m, (IMP)lzkj_didOutput);
     }
 
-    /* 把原始 IMP 绑定到这个 delegate 对象上 —— 关键修复！ */
-    objc_setAssociatedObject(delegate, kOrigDidOutputKey,
-                             (__bridge id)orig, OBJC_ASSOCIATION_ASSIGN);
+    /* 把原始 IMP 包装成 NSValue 绑定到这个 delegate 对象上 —— 关键修复！ */
+    NSValue *impValue = [NSValue valueWithPointer:(const void *)orig];
+    objc_setAssociatedObject(delegate, kOrigDidOutputKey, impValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     os_log(OS_LOG_DEFAULT, "[lzkj] 已接管采集代理: %{public}s (orig IMP=%p)",
            class_getName(cls), orig);
