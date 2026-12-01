@@ -1,0 +1,115 @@
+#include "usb_direct.h"
+#include <pthread.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <errno.h>
+
+static volatile int  g_running  = 0;
+static pthread_t     g_thread  = NULL;
+static hjud_frame_cb_t g_cb    = NULL;
+static void         *g_userdata = NULL;
+
+static void *reader_thread(void *arg) {
+    // 1) 创建 server socket
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) { fprintf(stderr, "[lzkj] socket() failed: %s\n", strerror(errno)); return NULL; }
+
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = htons(HJUD_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 只监听 127.0.0.1
+
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        fprintf(stderr, "[lzkj] bind(:%d) failed: %s\n", HJUD_PORT, strerror(errno));
+        close(srv);
+        return NULL;
+    }
+    if (listen(srv, 1) < 0) {
+        fprintf(stderr, "[lzkj] listen failed: %s\n", strerror(errno));
+        close(srv);
+        return NULL;
+    }
+    fprintf(stderr, "[lzkj] listening on 127.0.0.1:%d\n", HJUD_PORT);
+
+    while (g_running) {
+        // accept 加超时，方便 g_running=0 时退出
+        fd_set fds; FD_ZERO(&fds); FD_SET(srv, &fds);
+        struct timeval tv = { 1, 0 };
+        int r = select(srv + 1, &fds, NULL, NULL, &tv);
+        if (r <= 0) continue;
+
+        int cli = accept(srv, NULL, NULL);
+        if (cli < 0) { if (g_running) perror("accept"); continue; }
+        fprintf(stderr, "[lzkj] connected!\n");
+
+        // recv 循环
+        uint8_t buf[16 * 1024 * 1024];  // 16MB
+        size_t  pending = 0;
+
+        while (g_running) {
+            fd_set rfds; FD_ZERO(&rfds); FD_SET(cli, &rfds);
+            struct timeval tv2 = { 2, 0 };
+            int sel = select(cli + 1, &rfds, NULL, NULL, &tv2);
+            if (sel <= 0) continue;
+
+            ssize_t n = recv(cli, buf + pending, sizeof(buf) - pending, 0);
+            if (n <= 0) {
+                fprintf(stderr, "[lzkj] disconnected\n");
+                break;
+            }
+            pending += n;
+
+            // 循环 parse
+            while (pending >= HJUD_HEADER_BYTES) {
+                hjud_frame_t frame;
+                size_t consumed = 0;
+                int rc = hjud_parse(buf, pending, &frame, &consumed);
+                if (rc < 0) {
+                    // 坏帧，跳过 1 字节找下一个 "HJUD"
+                    memmove(buf, buf + 1, pending - 1);
+                    pending--;
+                    break;
+                }
+                if (g_cb) g_cb(&frame, g_userdata);
+                memmove(buf, buf + consumed, pending - consumed);
+                pending -= consumed;
+            }
+        }
+        close(cli);
+    }
+    close(srv);
+    return NULL;
+}
+
+int usb_direct_start(hjud_frame_cb_t cb, void *userdata) {
+    if (g_running) return 0;
+    g_cb = cb;
+    g_userdata = userdata;
+    g_running = 1;
+    if (pthread_create(&g_thread, NULL, reader_thread, NULL) != 0) {
+        g_running = 0;
+        return -1;
+    }
+    fprintf(stderr, "[lzkj] usb_direct started\n");
+    return 0;
+}
+
+void usb_direct_stop(void) {
+    if (!g_running) return;
+    g_running = 0;
+    if (g_thread) {
+        pthread_join(g_thread, NULL);
+        g_thread = NULL;
+    }
+}
+
+int usb_direct_is_running(void) { return g_running; }

@@ -1,0 +1,7 @@
+Project: MediaMTX
+Version: 1.18.1
+Upstream: https://github.com/bluenviron/mediamtx
+Release archive supplied by the HUJAO AI project owner:
+mediamtx_v1.18.1_windows_amd64.rar
+Archive SHA-256:
+58324e9fad3794f19140154fe5da7b0ada9068a0ce118685799f88d5fa73fea9

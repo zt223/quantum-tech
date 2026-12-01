@@ -1,0 +1,12 @@
+﻿node_modules/
+target/
+dist/
+*.log
+_work/
+output/
+build-arm64/
+build-arm64e/
+build-sim/
+ios-dylib/build/
+ios-dylib/dist/
+ios-dylib/_ipa_work/

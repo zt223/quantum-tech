@@ -1,0 +1,61 @@
+name: Build iOS VCam Dylib (量子科技)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Dylib version tag'
+        required: false
+        default: 'dev'
+
+jobs:
+  build-arm64:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode environment
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          which cmake && cmake --version | head -1
+
+      - name: Build arm64 (iphoneos)
+        run: |
+          cd ios-dylib
+          cmake -S . -B build \
+            -DIOS_ARCH=arm64 \
+            -DMIN_IOS_VER=15.0 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --verbose 2>&1 | tee build.log
+
+      - name: Verify dylib
+        run: |
+          DYLIB=ios-dylib/build/liblzkj_vcam.dylib
+          if [ ! -f "$DYLIB" ]; then
+            echo "❌ Build FAILED — dylib not found"
+            cat ios-dylib/build.log | tail -50
+            exit 1
+          fi
+          echo "✅ dylib built: $(ls -lh $DYLIB | awk '{print $5}')"
+          echo "Arch:"
+          lipo -info "$DYLIB"
+          echo "Load commands:"
+          otool -L "$DYLIB"
+          echo "Entry points:"
+          nm "$DYLIB" | grep -E "constructor|__attribute__" | head -5 || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lzkj-vcam-${{ github.event.inputs.version }}
+          path: ios-dylib/build/liblzkj_vcam.dylib
+
+      - name: Print summary
+        run: |
+          echo "=== ✅ 量子科技 iOS VCam dylib 构建完成 ==="
+          echo "产物: ios-dylib/build/liblzkj_vcam.dylib"
+          echo "大小: $(ls -lh ios-dylib/build/liblzkj_vcam.dylib | awk '{print $5}')"
+          echo "下一步: 下载此 dylib → 替换抖音A IPA Frameworks 下任何 dylib → 全能签重签"
