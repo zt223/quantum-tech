@@ -51,8 +51,10 @@ static void *reader_thread(void *arg) {
         if (cli < 0) { if (g_running) perror("accept"); continue; }
         fprintf(stderr, "[lzkj] connected!\n");
 
-        // recv 循环
-        uint8_t buf[16 * 1024 * 1024];  // 16MB
+        // recv 循环 —— iOS 线程栈只有 512KB，16MB 缓冲必须放堆上
+        const size_t buf_cap = 16 * 1024 * 1024;
+        uint8_t *buf = (uint8_t *)malloc(buf_cap);
+        if (!buf) { fprintf(stderr, "[lzkj] malloc 失败\n"); close(cli); continue; }
         size_t  pending = 0;
 
         while (g_running) {
@@ -84,6 +86,7 @@ static void *reader_thread(void *arg) {
                 pending -= consumed;
             }
         }
+        free(buf);
         close(cli);
     }
     close(srv);

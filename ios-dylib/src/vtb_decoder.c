@@ -1,198 +1,218 @@
+/*
+ * vtb_decoder.c —— Annex-B H.264 → VideoToolbox 硬解 → CVPixelBuffer 环缓冲
+ *
+ * 关键点：
+ *  1) 从流里抓 SPS(7)/PPS(8)，用 CMVideoFormatDescriptionCreateFromH264ParameterSets 建格式描述
+ *  2) 再把 VCL NAL(1..5) 转成 AVCC（4 字节大端长度前缀）作为样本数据
+ *  3) 用格式描述 + AVCC 建 CMSampleBuffer，送 VTDecompressionSession 解码
+ *  4) 解码回调把 CVPixelBuffer 推进 vcam_buffer
+ */
 #include "vtb_decoder.h"
 #include "vcam_buffer.h"
+
 #include <VideoToolbox/VideoToolbox.h>
 #include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
+#include <string.h>
+
+#define MAX_NAL 64
 
 static VTDecompressionSessionRef g_session = NULL;
+static CMVideoFormatDescriptionRef g_fmt = NULL;
+static uint32_t g_sps_hash = 0;
 static int g_width  = 0;
 static int g_height = 0;
 
-/* ------- AVCC 转换 ------- */
+/* ---------------- Annex-B 扫描 ---------------- */
 
-// 把 Annex-B H.264 流转换成 AVCC 格式（每个 NAL 前加 4 字节大端长度）
-// 同时自动提取 SPS/PPS 用于创建 CMFormatDescription
-static int h264_to_avcc(
-    const uint8_t *au, size_t au_len,
-    CFMutableDataRef *avcc_out,
-    CFDataRef *sps_out, CFDataRef *pps_out
-) {
-    CFMutableDataRef avcc = CFDataCreateMutable(kCFAllocatorDefault, au_len + 64);
-    CFMutableDataRef sps  = CFDataCreateMutable(kCFAllocatorDefault, 64);
-    CFMutableDataRef pps  = CFDataCreateMutable(kCFAllocatorDefault, 64);
-
-    size_t i = 0;
-    while (i < au_len) {
-        // 找 start code
-        size_t sc_off = i, sc_len = 0;
-        if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 0 && au[i + 3] == 1) { sc_len = 4; }
-        else if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1)              { sc_len = 3; }
-        else { i++; continue; }
-
-        i += sc_len;
-        uint8_t nal_type = au[i] & 0x1F;
-
-        // 下一个 start code 或 EOF
-        size_t next = i;
-        while (next < au_len) {
-            if (au[next] == 0 && next + 2 < au_len) {
-                if ((au[next+1]==0 && au[next+2]==1) ||
-                    (au[next+1]==0 && au[next+2]==0 && next+3<au_len && au[next+3]==1)) break;
-            }
-            next++;
+/* 从 from 开始找起始码；返回评审后的起始码偏移，*sc_len 写 3 或 4。
+ * 若命中 3 字节起始码且前一字节为 0，则判定是 4 字节起始码（并回收前导 0）。 */
+static size_t scan_start(const uint8_t *buf, size_t len, size_t from, size_t *sc_len) {
+    size_t i = from;
+    while (i + 3 <= len) {
+        if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
+            if (i > 0 && buf[i - 1] == 0) { *sc_len = 4; return i - 1; }
+            *sc_len = 3; return i;
         }
-        size_t nal_len = next - i;
-
-        // AVCC: 4 字节大端长度 + NAL data
-        uint8_t len_bytes[4];
-        len_bytes[0] = (nal_len >> 24) & 0xFF;
-        len_bytes[1] = (nal_len >> 16) & 0xFF;
-        len_bytes[2] = (nal_len >> 8)  & 0xFF;
-        len_bytes[3] =  nal_len        & 0xFF;
-        CFDataAppendBytes(avcc, len_bytes, 4);
-        CFDataAppendBytes(avcc, au + i, nal_len);
-
-        // 缓存 SPS/PPS
-        if (nal_type == 7) CFDataAppendBytes(sps, au + i, nal_len);
-        if (nal_type == 8) CFDataAppendBytes(pps, au + i, nal_len);
-
-        i = next;
+        i++;
     }
-
-    *avcc_out = avcc;
-    *sps_out  = CFDataGetLength(sps) > 0 ? CFRetain(sps) : NULL;
-    *pps_out  = CFDataGetLength(pps) > 0 ? CFRetain(pps) : NULL;
-    CFRelease(sps);
-    CFRelease(pps);
-    return 0;
+    return (size_t)-1;
 }
 
-/* ------- 解码回调 ------- */
-
-static void vtb_decompression_callback(
-    void *sourceFrameRefCon,
-    OSStatus status,
-    VTDecodeInfoFlags infoFlags,
-    CVImageBufferRef imageBuffer,
-    CMTime presentationTimeStamp,
-    CMTime presentationDuration
-) {
-    (void)sourceFrameRefCon; (void)infoFlags; (void)presentationDuration;
-    if (status != noErr || !imageBuffer) return;
-    // 取 CVPixelBuffer 里的 PTS
-    uint64_t pts_us = (uint64_t)(CMTimeGetSeconds(presentationTimeStamp) * 1000000.0);
-    vcam_buffer_push(imageBuffer, pts_us);
+static uint32_t fnv1a(const uint8_t *p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
 }
 
-/* ------- 公开 API ------- */
+/* ---------------- 解码回调 ---------------- */
 
-int vtb_decoder_init(void) {
-    vcam_buffer_init(4);  // 最多缓存 4 帧
-    return 0;
+static void vtb_decode_cb(void *refcon, OSStatus status, VTDecodeInfoFlags flags,
+                          CVImageBufferRef image, CMTime pts, CMTime dur) {
+    (void)refcon; (void)flags; (void)dur;
+    if (status != noErr || !image) return;
+    double sec = CMTimeGetSeconds(pts);
+    uint64_t pts_us = (sec > 0) ? (uint64_t)(sec * 1000000.0) : 0;
+    vcam_buffer_push(image, pts_us);
 }
 
-int vtb_decoder_feed(const uint8_t *au, size_t au_len, uint64_t pts_us) {
-    if (au_len < 4) return -1;
+/* ---------------- 会话管理 ---------------- */
 
-    CFMutableDataRef avcc = NULL;
-    CFDataRef sps = NULL, pps = NULL;
-    h264_to_avcc(au, au_len, &avcc, &sps, &pps);
-    if (!avcc) return -2;
-
-    // 需要时创建 session
-    if (!g_session && sps && pps) {
-        // 从 SPS 解析宽高
-        size_t sps_len = CFDataGetLength(sps);
-        const uint8_t *sps_bytes = CFDataGetBytePtr(sps);
-        // SPS 解析比较复杂，简单做法：VT 会自动探测
-        // 先按默认尺寸创建，后面 VT 会输出正确尺寸
-
-        CMVideoDimensions dims = { 640, 360 };  // 兜底
-        CFStringRef codec_type = kCMVideoCodecType_H264;
-
-        // CMFormatDescriptionCreate (iOS 8+)
-        // 简化：用 VTDecompressionSessionCreate 时传 NULL formatDescription，让 VT 自动探测
-        VTDecompressionOutputCallbackRecord cb;
-        cb.decompressionOutputCallback = vtb_decompression_callback;
-        cb.decompressionOutputRefCon  = NULL;
-
-        CFDictionaryRef attrs = CFDictionaryCreate(
-            kCFAllocatorDefault,
-            (const void *[]){ kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey },
-            (const void *[]){
-                CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &(int){ kCVPixelFormatType_420YpCbCr8BiPlanarFullRange }),
-                CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
-            },
-            2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
-        );
-
-        OSStatus st = VTDecompressionSessionCreate(
-            kCFAllocatorDefault,
-            NULL,   // formatDescription - VT 自动探测
-            NULL,   // decoderSpecification
-            attrs,
-            &cb,
-            &g_session
-        );
-        CFRelease(attrs);
-        CFRelease(codec_type);
-        fprintf(stderr, "[lzkj] VT session created: err=%d\n", (int)st);
-        if (st != noErr) {
-            CFRelease(avcc); if (sps) CFRelease(sps); if (pps) CFRelease(pps);
-            return -3;
-        }
-    }
-
-    if (!g_session) {
-        // 还没有 SPS/PPS，跳过
-        CFRelease(avcc); if (sps) CFRelease(sps); if (pps) CFRelease(pps);
-        return 0;
-    }
-
-    // 创建 CMSampleBuffer
-    CMBlockBufferRef block = NULL;
-    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
-        kCFAllocatorDefault, (void *)CFDataGetBytePtr(avcc), CFDataGetLength(avcc),
-        kCFAllocatorNull, NULL, 0, CFDataGetLength(avcc), 0, &block);
-    if (st != noErr) { CFRelease(avcc); return -4; }
-
-    CMFormatDescriptionRef fmt_desc = NULL;
-    // 从 SPS/PPS 创建 CMFormatDescription（VT session 已有，但给 sample buffer 还需要）
-    if (sps && pps) {
-        const uint8_t *ptrs[2] = { CFDataGetBytePtr(sps), CFDataGetBytePtr(pps) };
-        size_t lens[2] = { CFDataGetLength(sps), CFDataGetLength(pps) };
-        CMVideoFormatDescriptionCreateFromH264ParameterSets(
-            kCFAllocatorDefault, 2, ptrs, lens, 4, &fmt_desc);
-    }
-
-    CMSampleBufferRef sample = NULL;
-    CMTime pts = CMTimeMake(pts_us, 1000000);
-    CMSampleTimingInfo timing = { CMTimeMake(1, 30), pts, pts };
-    CMSampleBufferCreateReady(
-        kCFAllocatorDefault, block, fmt_desc, 1, 1, &timing, 0, NULL, &sample);
-
-    if (sample) {
-        VTDecodeFrameFlags flags = kVTDecodeFrame_DoNotOutputFrame == 0 ? 0 : 0;
-        OSStatus rc = VTDecompressionSessionDecodeFrame(g_session, sample, flags, NULL, NULL);
-        if (rc != noErr) fprintf(stderr, "[lzkj] VT decode err: %d\n", (int)rc);
-        CFRelease(sample);
-    }
-
-    CFRelease(block);
-    if (fmt_desc) CFRelease(fmt_desc);
-    CFRelease(avcc);
-    if (sps) CFRelease(sps);
-    if (pps) CFRelease(pps);
-    return 0;
-}
-
-void vtb_decoder_free(void) {
+static void destroy_session(void) {
     if (g_session) {
+        VTDecompressionSessionWaitForAsynchronousFrames(g_session);
         VTDecompressionSessionInvalidate(g_session);
         CFRelease(g_session);
         g_session = NULL;
     }
+    if (g_fmt) { CFRelease(g_fmt); g_fmt = NULL; }
+    g_width = g_height = 0;
+}
+
+static int ensure_session(const uint8_t *sps, size_t sps_len,
+                          const uint8_t *pps, size_t pps_len) {
+    uint32_t h = fnv1a(sps, sps_len) ^ (fnv1a(pps, pps_len) << 1);
+    if (g_session && g_fmt && h == g_sps_hash) return 0;   /* 没变化，复用 */
+
+    destroy_session();
+
+    const uint8_t *params[2] = { sps, pps };
+    size_t lens[2] = { sps_len, pps_len };
+
+    OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        kCFAllocatorDefault, 2, params, lens, 4 /*NAL length size*/, &g_fmt);
+    if (st != noErr) {
+        fprintf(stderr, "[lzkj] CreateFromH264ParameterSets 失败: %d\n", (int)st);
+        return -1;
+    }
+
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(g_fmt);
+    g_width = dims.width; g_height = dims.height;
+
+    /* 目标像素格式：摄像头常用的 NV12 视频范围，RTC 编码器最兼容 */
+    int fmt_type = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    CFNumberRef n_fmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fmt_type);
+    CFMutableDictionaryRef io = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const void *keys[2] = { kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey };
+    const void *vals[2] = { n_fmt, io };
+    CFDictionaryRef attrs = CFDictionaryCreate(
+        kCFAllocatorDefault, keys, vals, 2,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+    VTDecompressionOutputCallbackRecord cb = { vtb_decode_cb, NULL };
+    st = VTDecompressionSessionCreate(kCFAllocatorDefault, g_fmt, NULL, attrs, &cb, &g_session);
+
+    CFRelease(attrs);
+    CFRelease(io);
+    CFRelease(n_fmt);
+
+    if (st != noErr) {
+        fprintf(stderr, "[lzkj] VTDecompressionSessionCreate 失败: %d\n", (int)st);
+        CFRelease(g_fmt); g_fmt = NULL;
+        return -2;
+    }
+
+    g_sps_hash = h;
+    fprintf(stderr, "[lzkj] VT 会话就绪 %dx%d\n", g_width, g_height);
+    return 0;
+}
+
+/* ---------------- 公开 API ---------------- */
+
+int vtb_decoder_init(void) {
+    vcam_buffer_init(6);
+    return 0;
+}
+
+int vtb_decoder_feed(const uint8_t *au, size_t au_len, uint64_t pts_us) {
+    if (!au || au_len < 5) return -1;
+
+    /* 1) 先把 Annex-B 拆成 NAL 列表 */
+    size_t off = 0, sc_len = 0;
+    size_t sc = scan_start(au, au_len, 0, &sc_len);
+    if (sc == (size_t)-1) return -2;
+
+    const uint8_t *sps = NULL, *pps = NULL;
+    size_t sps_len = 0, pps_len = 0;
+
+    /* AVCC 输出缓冲（最多和输入一样大） */
+    uint8_t *avcc = (uint8_t *)malloc(au_len + 64);
+    if (!avcc) return -3;
+    size_t avcc_len = 0;
+    int vcl_count = 0;
+
+    while (sc != (size_t)-1) {
+        size_t nal_start = sc + sc_len;
+        size_t next_sc_len = 0;
+        size_t next_sc = scan_start(au, au_len, nal_start, &next_sc_len);
+        size_t nal_end = (next_sc == (size_t)-1) ? au_len : next_sc;
+        if (nal_end <= nal_start) break;
+
+        const uint8_t *n = au + nal_start;
+        size_t n_len = nal_end - nal_start;
+        uint8_t t = n[0] & 0x1F;
+
+        if (t == 7) { sps = n; sps_len = n_len; }
+        else if (t == 8) { pps = n; pps_len = n_len; }
+        else if (t >= 1 && t <= 5) {
+            if (avcc_len + 4 + n_len <= au_len + 64) {
+                avcc[avcc_len++] = (uint8_t)(n_len >> 24);
+                avcc[avcc_len++] = (uint8_t)(n_len >> 16);
+                avcc[avcc_len++] = (uint8_t)(n_len >> 8);
+                avcc[avcc_len++] = (uint8_t)(n_len);
+                memcpy(avcc + avcc_len, n, n_len);
+                avcc_len += n_len;
+                vcl_count++;
+            }
+        }
+        /* SPS/PPS/SEI/AUD 不进样本数据 */
+
+        sc = next_sc; sc_len = next_sc_len;
+    }
+
+    if (sps && pps) {
+        int rc = ensure_session(sps, sps_len, pps, pps_len);
+        if (rc != 0) { free(avcc); return rc; }
+    }
+
+    if (!g_session || vcl_count == 0) { free(avcc); return 0; }
+
+    /* 2) 拷贝到 CMBlockBuffer（VT 异步解码，不能引用我们的临时内存） */
+    CMBlockBufferRef block = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+        kCFAllocatorDefault, NULL, avcc_len, kCFAllocatorDefault, NULL,
+        0, avcc_len, kCMBlockBufferAssureMemoryNowFlag, &block);
+    if (st != noErr) { free(avcc); return -4; }
+
+    st = CMBlockBufferReplaceDataBytes(avcc, block, 0, avcc_len);
+    free(avcc);
+    if (st != noErr) { CFRelease(block); return -5; }
+
+    /* 3) 建 CMSampleBuffer */
+    CMSampleTimingInfo timing = {
+        .duration = CMTimeMake(1, 30),
+        .presentationTimeStamp = CMTimeMake((int64_t)pts_us, 1000000),
+        .decodeTimeStamp = kCMTimeInvalid,
+    };
+    CMSampleBufferRef sample = NULL;
+    st = CMSampleBufferCreateReady(kCFAllocatorDefault, block, g_fmt,
+                                   1, 1, &timing, 0, NULL, &sample);
+    CFRelease(block);
+    if (st != noErr || !sample) return -6;
+
+    VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression;
+    VTDecodeInfoFlags out_flags = 0;
+    OSStatus rc = VTDecompressionSessionDecodeFrame(g_session, sample, flags, NULL, &out_flags);
+    CFRelease(sample);
+
+    return (rc == noErr) ? 0 : -7;
+}
+
+void vtb_decoder_free(void) {
+    destroy_session();
     vcam_buffer_free();
 }
