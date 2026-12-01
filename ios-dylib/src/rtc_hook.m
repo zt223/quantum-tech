@@ -9,19 +9,25 @@
  *      有 —— 用我们的 CVPixelBuffer 造一个新的 CMSampleBuffer 传给下游
  *      没有 —— 原样透传系统摄像头帧
  *
- * 这样抖音/快手等走 AVFoundation 采集的 App 全部通吃，且没有任何外部依赖。
+ * 关键设计：每个 delegate 对象用 associated object 绑定自己的原始 IMP，
+ * 避免多个 delegate 时全局变量被覆盖导致野指针崩溃。
  */
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
+#import <objc/objc.h>
 
 #include <os/log.h>
 #include "vcam_buffer.h"
 #include <stdio.h>
 
 static IMP  g_orig_setDelegate = NULL;
-static void (*g_orig_didOutput)(id, SEL, id, CMSampleBufferRef, id) = NULL;
-static long g_replaced_frames = 0;
+static long g_replaced_frames  = 0;
+
+/* associated object key —— 每个 delegate 对象自己的原始 didOutput IMP */
+static const char *kOrigDidOutputKey = "lzkj.origDidOutput";
+
+typedef void (*DidOutputIMP)(id, SEL, id, CMSampleBufferRef, id);
 
 void lzkj_hook_install(void);
 
@@ -29,6 +35,14 @@ void lzkj_hook_install(void);
 
 static void lzkj_didOutput(id self, SEL _cmd, id output,
                            CMSampleBufferRef sbuf, id connection) {
+    /* 从 self 上取出该对象自己的原始 IMP（不是全局！） */
+    DidOutputIMP orig = (DidOutputIMP)objc_getAssociatedObject(self, kOrigDidOutputKey);
+    if (!orig) {
+        /* 理论上不应该走到这里，防御性 fallback */
+        os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ delegate 无绑定原始 IMP，跳过");
+        return;
+    }
+
     CVPixelBufferRef px = (CVPixelBufferRef)vcam_buffer_pop_latest(NULL);
 
     if (px) {
@@ -47,9 +61,7 @@ static void lzkj_didOutput(id self, SEL _cmd, id output,
             CFRelease(fmt);
 
             if (st == noErr && nsb) {
-                if (g_orig_didOutput) {
-                    g_orig_didOutput(self, _cmd, output, nsb, connection);
-                }
+                orig(self, _cmd, output, nsb, connection);
                 CFRelease(nsb);
                 CVBufferRelease(px);
                 if ((++g_replaced_frames & 0x3F) == 1) {
@@ -67,7 +79,7 @@ static void lzkj_didOutput(id self, SEL _cmd, id output,
     if ((g_passthrough & 0x3F) == 1) {
         os_log(OS_LOG_DEFAULT, "[lzkj] didOutput 透传 x%ld (缓冲空)", g_passthrough);
     }
-    if (g_orig_didOutput) g_orig_didOutput(self, _cmd, output, sbuf, connection);
+    orig(self, _cmd, output, sbuf, connection);
 }
 
 /* ---------- 给代理类装钩子 ---------- */
@@ -82,20 +94,30 @@ static void hook_delegate_class(id delegate) {
     if (!m) return;   /* 这个代理不管视频，忽略 */
 
     IMP current = method_getImplementation(m);
-    if (current == (IMP)lzkj_didOutput) return;   /* 已经换成我们的了 */
+    if (current == (IMP)lzkj_didOutput) {
+        /* 已经换成我们的了 —— 但还是确保它有绑定原始 IMP */
+        DidOutputIMP bound = (DidOutputIMP)objc_getAssociatedObject(delegate, kOrigDidOutputKey);
+        if (bound) return;  // 已绑定，无需重复
+    }
 
     const char *types = method_getTypeEncoding(m);
     IMP orig = method_getImplementation(m);
 
     if (class_addMethod(cls, sel, (IMP)lzkj_didOutput, types)) {
-        /* 说明该 selector 原本继承自父类，add 成功 → orig 是父类实现 */
-        g_orig_didOutput = (void (*)(id, SEL, id, CMSampleBufferRef, id))orig;
+        /* 该 selector 原本继承自父类 —— orig 就是父类的实现 */
+        // add 成功后，class_getInstanceMethod 拿到的就是我们的了
+        // 但 orig 变量里存的是 class_addMethod 之前的实现（父类的）
     } else {
-        /* 本类自己实现了，直接替换 */
-        g_orig_didOutput = (void (*)(id, SEL, id, CMSampleBufferRef, id))
-            method_setImplementation(m, (IMP)lzkj_didOutput);
+        /* 本类自己实现了 —— 用我们的替换，拿到原始实现 */
+        orig = method_setImplementation(m, (IMP)lzkj_didOutput);
     }
-    os_log(OS_LOG_DEFAULT, "[lzkj] 已接管采集代理: %{public}s", class_getName(cls));
+
+    /* 把原始 IMP 绑定到这个 delegate 对象上 —— 关键修复！ */
+    objc_setAssociatedObject(delegate, kOrigDidOutputKey,
+                             (__bridge id)orig, OBJC_ASSOCIATION_ASSIGN);
+
+    os_log(OS_LOG_DEFAULT, "[lzkj] 已接管采集代理: %{public}s (orig IMP=%p)",
+           class_getName(cls), orig);
 }
 
 /* ---------- swizzle setSampleBufferDelegate:queue: ---------- */
