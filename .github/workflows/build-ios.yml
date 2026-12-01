@@ -18,64 +18,50 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Configure arm64
+      - name: Configure arm64 ONLY (no arm64e — PAC incompatible with zsign)
         run: |
           cd ios-dylib
-          cmake -S . -B build-arm64 \
+          cmake -S . -B build \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_BUILD_TYPE=Release
 
-      - name: Configure arm64e
-        run: |
-          cd ios-dylib
-          cmake -S . -B build-arm64e \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_ARCHITECTURES=arm64e \
-            -DCMAKE_OSX_SYSROOT=iphoneos \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-            -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build ios-dylib/build --verbose
 
-      - name: Build both
-        run: |
-          cmake --build ios-dylib/build-arm64 --verbose
-          cmake --build ios-dylib/build-arm64e --verbose
-
-      - name: Merge + fix install_name + strip signatures
+      - name: Fix install_name + strip signatures
         run: |
           set -e
-          A=ios-dylib/build-arm64/$LIBNAME.dylib
-          E=ios-dylib/build-arm64e/$LIBNAME.dylib
-          OUT=ios-dylib/$LIBNAME.dylib
+          LIB=ios-dylib/build/$LIBNAME.dylib
 
-          lipo -create "$A" "$E" -output "$OUT"
-          echo "--- lipo ---"
-          lipo -info "$OUT"
+          echo "--- file info ---"
+          file "$LIB"
+          lipo -info "$LIB"
 
           echo "--- 改 install_name ---"
-          # 先签一个临时 ad-hoc 签名（install_name_tool 需要）
-          codesign --force --sign - --timestamp=none "$OUT"
-          install_name_tool -id "$INSTALL_PATH" "$OUT"
-          echo "  install_name -> $INSTALL_PATH"
+          codesign --force --sign - --timestamp=none "$LIB"
+          install_name_tool -id "$INSTALL_PATH" "$LIB"
 
           echo "--- 剥掉所有签名 ---"
-          codesign --remove-signature "$OUT" 2>/dev/null || true
+          codesign --remove-signature "$LIB" 2>/dev/null || true
 
           echo "--- 验证 ---"
           echo "install name:"
-          otool -D "$OUT"
-          if otool -l "$OUT" | grep -q "cmd LC_CODE_SIGNATURE"; then
+          otool -D "$LIB"
+          echo "架构:"
+          lipo -info "$LIB"
+          if otool -l "$LIB" | grep -q "cmd LC_CODE_SIGNATURE"; then
             echo "❌ 仍有 LC_CODE_SIGNATURE"
             exit 1
           else
             echo "✅ 无 LC_CODE_SIGNATURE"
           fi
           echo "依赖:"
-          otool -L "$OUT" | head -15
+          otool -L "$LIB"
 
       - uses: actions/upload-artifact@v4
         with:
           name: lzkj-vcam
-          path: ios-dylib/VCamLocalVideoV2_13_stream_base.dylib
+          path: ios-dylib/build/VCamLocalVideoV2_13_stream_base.dylib

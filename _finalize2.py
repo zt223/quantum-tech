@@ -44,8 +44,11 @@ for name, s in get_slices(d):
     sig_str = "❌ 有签名" if has_sig else "✅ 无签名"
     id_ok = dylib_id == "/usr/lib/VCamLocalVideoV2_13_stream_base.dylib"
     id_str = "✅" if id_ok else f"❌ {dylib_id}"
-    print(f"  {name}: {sig_str}  ID={id_str}  ncmds={ncmds}")
-    if has_sig or not id_ok:
+    # 检查是否只有 arm64（无 arm64e）
+    arch_ok = name == "arm64" or name == "thin"
+    arch_str = "✅" if arch_ok else f"❌ {name} (arm64e PAC 问题!)"
+    print(f"  {name}: {sig_str}  ID={id_str}  arch={arch_str}  ncmds={ncmds}")
+    if has_sig or not id_ok or not arch_ok:
         ok = False
 
 if not ok:

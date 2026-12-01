@@ -12,6 +12,8 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
         "        -DCMAKE_BUILD_TYPE=Release")
 endif()
 
+# 只编 arm64 —— arm64e 的 PAC 指针认证与 zsign/全能签 不兼容
+# 抖音 App 本身是 arm64 (App Store 不允许 arm64e)，不需要 arm64e 切片
 project(lzkj_vcam_dylib LANGUAGES C OBJC)
 
 set(CMAKE_C_STANDARD 11)
