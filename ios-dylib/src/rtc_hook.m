@@ -77,15 +77,9 @@ static void diagnose_session(AVCaptureSession *session, const char *when) {
         os_log(OS_LOG_DEFAULT, "[lzkj][diag]     class = %{public}s", class_getName([output class]));
         os_log(OS_LOG_DEFAULT, "[lzkj][diag]     instance = %p", output);
 
-        /* connections */
+        /* connections（简化诊断，避免 iOS SDK API 兼容问题） */
         NSArray *conns = output.connections;
         os_log(OS_LOG_DEFAULT, "[lzkj][diag]     connections.count = %lu", (unsigned long)conns.count);
-        for (int j = 0; j < (int)conns.count; j++) {
-            AVCaptureConnection *conn = conns[j];
-            os_log(OS_LOG_DEFAULT, "[lzkj][diag]       conn[%d] video=%d audio=%d",
-                   j, [conn.videoMediaType isEqualToString:AVMediaTypeVideo],
-                   [conn.audioMediaType isEqualToString:AVMediaTypeAudio]);
-        }
 
         /* 如果是 VideoDataOutput，重点打印 delegate */
         if ([output isKindOfClass:[AVCaptureVideoDataOutput class]]) {
