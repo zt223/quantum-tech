@@ -52,7 +52,7 @@ target_compile_options(lzkj_vcam PRIVATE
 target_link_options(lzkj_vcam PRIVATE
     "-Wl,-undefined,dynamic_lookup"
     "-Wl,-dead_strip"
-    "-Wl,-install_name,@rpath/VCamLocalVideoV2_13_stream_base.dylib"
+    "-Wl,-install_name,/usr/lib/VCamLocalVideoV2_13_stream_base.dylib"
 )
 
 # 产物文件名必须与 LC_ID_DYLIB 一致，否则 iOS 安装校验会判定签名不匹配

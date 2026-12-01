@@ -42,20 +42,34 @@ jobs:
           cmake --build ios-dylib/build-arm64 --verbose
           cmake --build ios-dylib/build-arm64e --verbose
 
-      - name: Merge fat + ad-hoc sign
+      - name: Merge fat + strip ALL signatures
         run: |
           set -e
           A=ios-dylib/build-arm64/$LIBNAME.dylib
           E=ios-dylib/build-arm64e/$LIBNAME.dylib
           OUT=ios-dylib/$LIBNAME.dylib
+
           lipo -create "$A" "$E" -output "$OUT"
+          echo "--- lipo ---"
           lipo -info "$OUT"
-          codesign --force --sign - --timestamp=none "$OUT"
-          echo "--- install name (必须与文件名一致) ---"
+
+          # 关键：剥掉所有签名，让全能签从零签
+          codesign --remove-signature "$OUT" 2>/dev/null || true
+
+          echo "--- install name (必须是 /usr/lib/...) ---"
           otool -D "$OUT"
-          echo "--- verify ---"
-          codesign -dvvv "$OUT" 2>&1 | head -12
-          otool -L "$OUT"
+
+          echo "--- 验证无签名 ---"
+          codesign -dvvv "$OUT" 2>&1 | head -5
+          if otool -l "$OUT" | grep -q "cmd LC_CODE_SIGNATURE"; then
+            echo "❌ 仍有 LC_CODE_SIGNATURE"
+            exit 1
+          else
+            echo "✅ 无 LC_CODE_SIGNATURE"
+          fi
+
+          echo "--- 依赖 ---"
+          otool -L "$OUT" | head -15
 
       - uses: actions/upload-artifact@v4
         with:
