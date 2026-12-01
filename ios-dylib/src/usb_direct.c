@@ -1,4 +1,4 @@
-#include <syslog.h>
+#include <os/log.h>
 #include "usb_direct.h"
 #include <pthread.h>
 #include <sys/socket.h>
@@ -18,7 +18,7 @@ static void         *g_userdata = NULL;
 static void *reader_thread(void *arg) {
     // 1) 创建 server socket
     int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) { syslog(LOG_NOTICE, "[lzkj] socket() failed: %s\n", strerror(errno)); return NULL; }
+    if (srv < 0) { os_log(OS_LOG_DEFAULT, "[lzkj] socket() failed: %{public}s", strerror(errno)); return NULL; }
 
     int yes = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
@@ -30,16 +30,16 @@ static void *reader_thread(void *arg) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 只监听 127.0.0.1
 
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        syslog(LOG_NOTICE, "[lzkj] bind(:%d) failed: %s\n", HJUD_PORT, strerror(errno));
+        os_log(OS_LOG_DEFAULT, "[lzkj] bind(:%d) failed: %{public}s", HJUD_PORT, strerror(errno));
         close(srv);
         return NULL;
     }
     if (listen(srv, 1) < 0) {
-        syslog(LOG_NOTICE, "[lzkj] listen failed: %s\n", strerror(errno));
+        os_log(OS_LOG_DEFAULT, "[lzkj] listen failed: %{public}s", strerror(errno));
         close(srv);
         return NULL;
     }
-    syslog(LOG_NOTICE, "[lzkj] listening on 127.0.0.1:%d\n", HJUD_PORT);
+    os_log(OS_LOG_DEFAULT, "[lzkj] listening on 127.0.0.1:%d", HJUD_PORT);
 
     while (g_running) {
         // accept 加超时，方便 g_running=0 时退出
@@ -50,12 +50,12 @@ static void *reader_thread(void *arg) {
 
         int cli = accept(srv, NULL, NULL);
         if (cli < 0) { if (g_running) perror("accept"); continue; }
-        syslog(LOG_NOTICE, "[lzkj] connected!\n");
+        os_log(OS_LOG_DEFAULT, "[lzkj] connected!");
 
         // recv 循环 —— iOS 线程栈只有 512KB，16MB 缓冲必须放堆上
         const size_t buf_cap = 16 * 1024 * 1024;
         uint8_t *buf = (uint8_t *)malloc(buf_cap);
-        if (!buf) { syslog(LOG_NOTICE, "[lzkj] malloc 失败\n"); close(cli); continue; }
+        if (!buf) { os_log(OS_LOG_DEFAULT, "[lzkj] malloc 失败"); close(cli); continue; }
         size_t  pending = 0;
 
         while (g_running) {
@@ -64,9 +64,9 @@ static void *reader_thread(void *arg) {
             int sel = select(cli + 1, &rfds, NULL, NULL, &tv2);
             if (sel <= 0) continue;
 
-            ssize_t n = recv(cli, buf + pending, sizeof(buf) - pending, 0);
+            ssize_t n = recv(cli, buf + pending, buf_cap - pending, 0);
             if (n <= 0) {
-                syslog(LOG_NOTICE, "[lzkj] disconnected\n");
+                os_log(OS_LOG_DEFAULT, "[lzkj] disconnected");
                 break;
             }
             pending += n;
@@ -111,7 +111,7 @@ int usb_direct_start(hjud_frame_cb_t cb, void *userdata) {
         g_running = 0;
         return -1;
     }
-    syslog(LOG_NOTICE, "[lzkj] usb_direct started\n");
+    os_log(OS_LOG_DEFAULT, "[lzkj] usb_direct started");
     return 0;
 }
 

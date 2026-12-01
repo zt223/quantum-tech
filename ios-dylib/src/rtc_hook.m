@@ -15,7 +15,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 
-#include <syslog.h>
+#include <os/log.h>
 #include "vcam_buffer.h"
 #include <stdio.h>
 
@@ -53,7 +53,7 @@ static void lzkj_didOutput(id self, SEL _cmd, id output,
                 CFRelease(nsb);
                 CVBufferRelease(px);
                 if ((++g_replaced_frames & 0x3F) == 1) {
-                    syslog(LOG_NOTICE, "[lzkj] 已注入 USB 帧 x%ld\n", g_replaced_frames);
+                    os_log(OS_LOG_DEFAULT, "[lzkj] 已注入 USB 帧 x%ld", g_replaced_frames);
                 }
                 return;
             }
@@ -90,7 +90,7 @@ static void hook_delegate_class(id delegate) {
         g_orig_didOutput = (void (*)(id, SEL, id, CMSampleBufferRef, id))
             method_setImplementation(m, (IMP)lzkj_didOutput);
     }
-    syslog(LOG_NOTICE, "[lzkj] 已接管采集代理: %s\n", class_getName(cls));
+    os_log(OS_LOG_DEFAULT, "[lzkj] 已接管采集代理: %{public}s", class_getName(cls));
 }
 
 /* ---------- swizzle setSampleBufferDelegate:queue: ---------- */
@@ -108,17 +108,17 @@ static void lzkj_setDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t qu
 void lzkj_hook_install(void) {
     Class cls = NSClassFromString(@"AVCaptureVideoDataOutput");
     if (!cls) {
-        syslog(LOG_NOTICE, "[lzkj] 找不到 AVCaptureVideoDataOutput\n");
+        os_log(OS_LOG_DEFAULT, "[lzkj] 找不到 AVCaptureVideoDataOutput");
         return;
     }
 
     SEL sel = NSSelectorFromString(@"setSampleBufferDelegate:queue:");
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) {
-        syslog(LOG_NOTICE, "[lzkj] 找不到 setSampleBufferDelegate:queue:\n");
+        os_log(OS_LOG_DEFAULT, "[lzkj] 找不到 setSampleBufferDelegate:queue:");
         return;
     }
 
     g_orig_setDelegate = method_setImplementation(m, (IMP)lzkj_setDelegate);
-    syslog(LOG_NOTICE, "[lzkj] 采集入口 hook 已安装\n");
+    os_log(OS_LOG_DEFAULT, "[lzkj] 采集入口 hook 已安装");
 }

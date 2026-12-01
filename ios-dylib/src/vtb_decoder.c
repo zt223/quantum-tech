@@ -7,7 +7,7 @@
  *  3) 用格式描述 + AVCC 建 CMSampleBuffer，送 VTDecompressionSession 解码
  *  4) 解码回调把 CVPixelBuffer 推进 vcam_buffer
  */
-#include <syslog.h>
+#include <os/log.h>
 #include "vtb_decoder.h"
 #include "vcam_buffer.h"
 
@@ -86,7 +86,7 @@ static int ensure_session(const uint8_t *sps, size_t sps_len,
     OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
         kCFAllocatorDefault, 2, params, lens, 4 /*NAL length size*/, &g_fmt);
     if (st != noErr) {
-        syslog(LOG_NOTICE, "[lzkj] CreateFromH264ParameterSets 失败: %d\n", (int)st);
+        os_log(OS_LOG_DEFAULT, "[lzkj] CreateFromH264ParameterSets 失败: %d", (int)st);
         return -1;
     }
 
@@ -113,13 +113,13 @@ static int ensure_session(const uint8_t *sps, size_t sps_len,
     CFRelease(n_fmt);
 
     if (st != noErr) {
-        syslog(LOG_NOTICE, "[lzkj] VTDecompressionSessionCreate 失败: %d\n", (int)st);
+        os_log(OS_LOG_DEFAULT, "[lzkj] VTDecompressionSessionCreate 失败: %d", (int)st);
         CFRelease(g_fmt); g_fmt = NULL;
         return -2;
     }
 
     g_sps_hash = h;
-    syslog(LOG_NOTICE, "[lzkj] VT 会话就绪 %dx%d\n", g_width, g_height);
+    os_log(OS_LOG_DEFAULT, "[lzkj] VT 会话就绪 %dx%d", g_width, g_height);
     return 0;
 }
 

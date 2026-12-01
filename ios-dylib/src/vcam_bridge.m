@@ -4,7 +4,7 @@
  */
 #import <Foundation/Foundation.h>
 
-#include <syslog.h>
+#include <os/log.h>
 #include "hjud.h"
 #include "usb_direct.h"
 #include "vtb_decoder.h"
@@ -64,7 +64,7 @@ void VCamLocalVideoV2LoadMarker(void) {
     static int done = 0;
     if (done) return;
     done = 1;
-    syslog(LOG_NOTICE, "[lzkj] VCamLocalVideoV2LoadMarker 被调用\n");
+    os_log(OS_LOG_DEFAULT, "[lzkj] VCamLocalVideoV2LoadMarker 被调用");
     if (!usb_direct_is_running()) {
         usb_direct_start(on_frame, NULL);
     }
@@ -72,18 +72,18 @@ void VCamLocalVideoV2LoadMarker(void) {
 
 __attribute__((constructor))
 static void lzkj_dylib_init(void) {
-    syslog(LOG_NOTICE, "\n[lzkj] ===== 量子科技 VCam 启动 =====\n");
+    os_log(OS_LOG_DEFAULT, "[lzkj] ===== 量子科技 VCam 启动 =====");
 
     vtb_decoder_init();
     lzkj_hook_install();
 
     if (usb_direct_start(on_frame, NULL) == 0) {
-        syslog(LOG_NOTICE, "[lzkj] USB 直连监听 127.0.0.1:%d\n", HJUD_PORT);
+        os_log(OS_LOG_DEFAULT, "[lzkj] USB 直连监听 127.0.0.1:%d", HJUD_PORT);
     } else {
-        syslog(LOG_NOTICE, "[lzkj] USB 直连监听失败\n");
+        os_log(OS_LOG_DEFAULT, "[lzkj] USB 直连监听失败");
     }
 
-    syslog(LOG_NOTICE, "[lzkj] ===== 初始化完成 =====\n\n");
+    os_log(OS_LOG_DEFAULT, "[lzkj] ===== 初始化完成 =====");
 }
 
 __attribute__((destructor))
