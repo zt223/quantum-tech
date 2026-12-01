@@ -12,35 +12,48 @@ jobs:
       - name: Toolchain info
         run: |
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --show-sdk-version
-          cmake --version | head -1
 
-      - name: Configure
+      - name: Configure arm64
         run: |
           cd ios-dylib
-          cmake -S . -B build \
+          cmake -S . -B build-arm64 \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build
-        run: cmake --build ios-dylib/build --verbose
-
-      - name: Verify
+      - name: Configure arm64e
         run: |
-          F=ios-dylib/build/liblzkj_vcam.dylib
-          ls -lh "$F"
-          echo "--- arch ---"
-          lipo -info "$F"
-          echo "--- linked ---"
-          otool -L "$F"
-          echo "--- exports ---"
-          nm -gU "$F" | head -20
+          cd ios-dylib
+          cmake -S . -B build-arm64e \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64e \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build both
+        run: |
+          cmake --build ios-dylib/build-arm64 --verbose
+          cmake --build ios-dylib/build-arm64e --verbose
+
+      - name: Merge fat + ad-hoc sign
+        run: |
+          set -e
+          A=ios-dylib/build-arm64/liblzkj_vcam.dylib
+          E=ios-dylib/build-arm64e/liblzkj_vcam.dylib
+          MA=ios-dylib/build-arm64/CMakeFiles/lzkj_vcam.dir
+          OUT=ios-dylib/liblzkj_vcam.dylib
+          lipo -create "$A" "$E" -output "$OUT"
+          lipo -info "$OUT"
+          codesign --force --sign - --timestamp=none "$OUT"
+          echo "--- verify ---"
+          codesign -dvvv "$OUT" 2>&1 | head -20
+          otool -L "$OUT"
 
       - uses: actions/upload-artifact@v4
         with:
           name: lzkj-vcam
-          path: ios-dylib/build/liblzkj_vcam.dylib
+          path: ios-dylib/liblzkj_vcam.dylib
