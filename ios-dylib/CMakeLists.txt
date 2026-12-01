@@ -50,15 +50,15 @@ target_compile_options(lzkj_vcam PRIVATE
 
 # 注入到宿主 App 后，substrate 等符号由宿主进程解析
 target_link_options(lzkj_vcam PRIVATE
-    "-Wl,-undefined,dynamic_lookup"
     "-Wl,-dead_strip"
-    "-Wl,-install_name,/usr/lib/VCamLocalVideoV2_13_stream_base.dylib"
+    "-Wl,-not_for_dyld_shared_cache"
 )
 
-# 产物文件名必须与 LC_ID_DYLIB 一致，否则 iOS 安装校验会判定签名不匹配
+# 产物文件名 + install_name 必须与四海原版完全一致
 set_target_properties(lzkj_vcam PROPERTIES
     OUTPUT_NAME "VCamLocalVideoV2_13_stream_base"
     PREFIX ""
+    INSTALL_NAME_DIR "/usr/lib"
     POSITION_INDEPENDENT_CODE ON
     MACOSX_BUNDLE OFF
 )
