@@ -35,6 +35,37 @@ static void on_frame(const hjud_frame_t *frame, void *userdata) {
     }
 }
 
+/* ===== 兼容四海 loadcontrol 的导出符号 =====
+ * VCamLocalVideoV2 是动态加载的 dylib，四海原版导出这 4 个符号，
+ * loadcontrol 通过 dlopen + dlsym 它们来识别/初始化 VCam 模块。
+ * 自研版缺了这些符号 → loadcontrol 判定模块无效 → 不启动 USB 直连
+ * → iPhone 端 38471 不监听 → PC 端报 "iPhone not in VCam mode"。
+ *
+ * 必须用 visibility("default") + used，防止 dead_strip / 默认隐藏把它们干掉。
+ */
+__attribute__((visibility("default"), used))
+int _VCamLocalVideoV2 = 1;
+
+__attribute__((visibility("default"), used))
+int _VCamLocalVideoV2ABIVersion = 326;
+
+__attribute__((visibility("default"), used))
+const char _VCamLocalVideoV2BuildInfo[] =
+    "VCam local-video v3.8.26; iOS 14+; USB Direct (lzkj)";
+
+/* LoadMarker: loadcontrol 调用它确认模块已加载并触发初始化。
+ * 用最保守的无参无返回约定；内部做幂等初始化，确保 38471 监听起来。 */
+__attribute__((visibility("default"), used))
+void _VCamLocalVideoV2LoadMarker(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    fprintf(stderr, "[lzkj] _VCamLocalVideoV2LoadMarker 被调用\n");
+    if (!usb_direct_is_running()) {
+        usb_direct_start(on_frame, NULL);
+    }
+}
+
 __attribute__((constructor))
 static void lzkj_dylib_init(void) {
     fprintf(stderr, "\n[lzkj] ===== 量子科技 VCam 启动 =====\n");

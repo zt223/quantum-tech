@@ -51,8 +51,9 @@ target_compile_options(lzkj_vcam PRIVATE
 )
 
 # 注入到宿主 App 后，substrate 等符号由宿主进程解析
+# 注意：不能 -dead_strip，否则会剥离 _VCamLocalVideoV2* 兼容导出符号，
+# 导致 loadcontrol dlsym 失败 → USB 直连不初始化。
 target_link_options(lzkj_vcam PRIVATE
-    "-Wl,-dead_strip"
     "-Wl,-not_for_dyld_shared_cache"
 )
 
