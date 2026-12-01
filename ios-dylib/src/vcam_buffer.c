@@ -1,3 +1,4 @@
+#include <syslog.h>
 #include "vcam_buffer.h"
 #include <pthread.h>
 #include <stdlib.h>

@@ -1,3 +1,4 @@
+#include <syslog.h>
 #include "hjud.h"
 #include <string.h>
 
