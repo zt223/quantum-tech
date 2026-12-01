@@ -83,7 +83,8 @@ static void diagnose_session(AVCaptureSession *session, const char *when) {
         for (int j = 0; j < (int)conns.count; j++) {
             AVCaptureConnection *conn = conns[j];
             os_log(OS_LOG_DEFAULT, "[lzkj][diag]       conn[%d] video=%d audio=%d",
-                   j, conn.hasVideo, conn.hasAudio);
+                   j, [conn.videoMediaType isEqualToString:AVMediaTypeVideo],
+                   [conn.audioMediaType isEqualToString:AVMediaTypeAudio]);
         }
 
         /* 如果是 VideoDataOutput，重点打印 delegate */
@@ -125,7 +126,7 @@ static void diagnose_session(AVCaptureSession *session, const char *when) {
 
                 /* ★ 关键诊断4：遵循了哪些协议 */
                 unsigned int protoCount = 0;
-                Protocol **protos = class_copyProtocolList(delClass, &protoCount);
+                Protocol * __unsafe_unretained *protos = class_copyProtocolList(delClass, &protoCount);
                 os_log(OS_LOG_DEFAULT, "[lzkj][diag]     遵循的协议 (%u):", protoCount);
                 for (unsigned int pi = 0; pi < protoCount; pi++) {
                     os_log(OS_LOG_DEFAULT, "[lzkj][diag]       - %{public}s", protocol_getName(protos[pi]));
