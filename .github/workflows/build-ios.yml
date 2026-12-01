@@ -3,6 +3,9 @@ name: Build iOS VCam Dylib
 on:
   workflow_dispatch:
 
+env:
+  LIBNAME: VCamLocalVideoV2_13_stream_base
+
 jobs:
   build:
     runs-on: macos-latest
@@ -42,18 +45,19 @@ jobs:
       - name: Merge fat + ad-hoc sign
         run: |
           set -e
-          A=ios-dylib/build-arm64/liblzkj_vcam.dylib
-          E=ios-dylib/build-arm64e/liblzkj_vcam.dylib
-          MA=ios-dylib/build-arm64/CMakeFiles/lzkj_vcam.dir
-          OUT=ios-dylib/liblzkj_vcam.dylib
+          A=ios-dylib/build-arm64/$LIBNAME.dylib
+          E=ios-dylib/build-arm64e/$LIBNAME.dylib
+          OUT=ios-dylib/$LIBNAME.dylib
           lipo -create "$A" "$E" -output "$OUT"
           lipo -info "$OUT"
           codesign --force --sign - --timestamp=none "$OUT"
+          echo "--- install name (必须与文件名一致) ---"
+          otool -D "$OUT"
           echo "--- verify ---"
-          codesign -dvvv "$OUT" 2>&1 | head -20
+          codesign -dvvv "$OUT" 2>&1 | head -12
           otool -L "$OUT"
 
       - uses: actions/upload-artifact@v4
         with:
           name: lzkj-vcam
-          path: ios-dylib/liblzkj_vcam.dylib
+          path: ios-dylib/VCamLocalVideoV2_13_stream_base.dylib
