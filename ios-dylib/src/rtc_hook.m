@@ -27,7 +27,9 @@
 #include "vcam_buffer.h"
 #include <stdio.h>
 
-static IMP  g_orig_setDelegate = NULL;
+static IMP  g_orig_setDelegateQ = NULL;   /* setSampleBufferDelegate:queue: */
+static IMP  g_orig_setDelegateNQ = NULL;  /* setSampleBufferDelegate: (no queue) */
+static IMP  g_orig_setDelegateV = NULL;   /* setDelegate: (AVCaptureOutput) */
 static long g_replaced_frames  = 0;
 static long g_passthrough      = 0;
 
@@ -164,57 +166,113 @@ didDropSampleBuffer:(CMSampleBufferRef)sampleBuffer
 @end
 
 /* ============================================================
- * Hook setSampleBufferDelegate:queue:
- *
- * 只 hook 这一个方法！App 调这个方法设 delegate 时，
- * 我们把真实 delegate 包成 LZKJFrameProxy 再设回去。
+ * 统一的 proxy 安装逻辑
  * ============================================================ */
-
-static void lzkj_setDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
-    os_log(OS_LOG_DEFAULT, "[lzkj] 🎯 setSampleBufferDelegate 被调用! delegate=%{public}s",
-           delegate ? class_getName([delegate class]) : "nil");
-
-    /* 已经是我们的 proxy 了？直接调原始方法，不要双重包裹 */
+static id lzkj_wrap_delegate(id delegate) {
     if ([delegate isKindOfClass:[LZKJFrameProxy class]]) {
-        if (g_orig_setDelegate) {
-            ((void (*)(id, SEL, id, dispatch_queue_t))g_orig_setDelegate)(
-                self, _cmd, delegate, queue);
-        }
-        return;
+        return delegate; /* 已经包过了 */
     }
-
-    /* 包一层 proxy */
-    LZKJFrameProxy *proxy = [[LZKJFrameProxy alloc] initWithDelegate:delegate queue:queue];
+    LZKJFrameProxy *proxy = [[LZKJFrameProxy alloc] initWithDelegate:delegate queue:dispatch_get_main_queue()];
     os_log(OS_LOG_DEFAULT, "[lzkj] 🔧 用 LZKJFrameProxy 包裹 %{public}s → 注入成功",
            delegate ? class_getName([delegate class]) : "nil");
-
-    /* 调原始 setSampleBufferDelegate:queue:，传入 proxy */
-    if (g_orig_setDelegate) {
-        ((void (*)(id, SEL, id, dispatch_queue_t))g_orig_setDelegate)(
-            self, _cmd, proxy, queue);
-    }
-
-    os_log(OS_LOG_DEFAULT, "[lzkj] ✅ Proxy 已设置，USB 帧注入随时生效");
+    return proxy;
 }
 
 /* ============================================================
- * 安装 hook —— 只改一个方法！
+ * Hook 1: setSampleBufferDelegate:queue: （AVCaptureVideoDataOutput 主要方法）
+ * ============================================================ */
+static void lzkj_setDelegateQ(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
+    os_log(OS_LOG_DEFAULT, "[lzkj] 🎯 setSampleBufferDelegate:queue: delegate=%{public}s",
+           delegate ? class_getName([delegate class]) : "nil");
+
+    if (g_orig_setDelegateQ) {
+        id wrapped = lzkj_wrap_delegate(delegate);
+        ((void (*)(id, SEL, id, dispatch_queue_t))g_orig_setDelegateQ)(
+            self, _cmd, wrapped, queue);
+    }
+}
+
+/* ============================================================
+ * Hook 2: setSampleBufferDelegate: （不带 queue 的版本！）
+ * ============================================================ */
+static void lzkj_setDelegateNQ(id self, SEL _cmd, id delegate) {
+    os_log(OS_LOG_DEFAULT, "[lzkj] 🎯 setSampleBufferDelegate: (无queue!) delegate=%{public}s",
+           delegate ? class_getName([delegate class]) : "nil");
+
+    if (g_orig_setDelegateNQ) {
+        id wrapped = lzkj_wrap_delegate(delegate);
+        ((void (*)(id, SEL, id))g_orig_setDelegateNQ)(self, _cmd, wrapped);
+    }
+}
+
+/* ============================================================
+ * Hook 3: setDelegate: （AVCaptureOutput 基类的方法！）
+ * ============================================================ */
+static void lzkj_setDelegateV(id self, SEL _cmd, id delegate) {
+    os_log(OS_LOG_DEFAULT, "[lzkj] 🎯 setDelegate: (AVCaptureOutput基类!) delegate=%{public}s self=%{public}s",
+           delegate ? class_getName([delegate class]) : "nil",
+           class_getName([self class]));
+
+    if (g_orig_setDelegateV) {
+        id wrapped = lzkj_wrap_delegate(delegate);
+        ((void (*)(id, SEL, id))g_orig_setDelegateV)(self, _cmd, wrapped);
+    }
+}
+
+/* ============================================================
+ * 安装 hook —— 三个方法全 hook！
  * ============================================================ */
 
-void lzkj_hook_install(void) {
-    Class cls = NSClassFromString(@"AVCaptureVideoDataOutput");
-    if (!cls) {
-        os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ 找不到 AVCaptureVideoDataOutput");
-        return;
-    }
-
-    SEL sel = NSSelectorFromString(@"setSampleBufferDelegate:queue:");
+static void _try_hook(Class cls, const char *sel_name, IMP new_impl, IMP *out_orig) {
+    SEL sel = sel_registerName(sel_name);
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) {
-        os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ 找不到 setSampleBufferDelegate:queue:");
+        os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ %{public}s 找不到方法 %{public}s",
+               class_getName(cls), sel_name);
         return;
     }
+    *out_orig = method_setImplementation(m, new_impl);
+    os_log(OS_LOG_DEFAULT, "[lzkj] ✅ hook %{public}s.%{public}s → orig=%p",
+           class_getName(cls), sel_name, *out_orig);
+}
 
-    g_orig_setDelegate = method_setImplementation(m, (IMP)lzkj_setDelegate);
-    os_log(OS_LOG_DEFAULT, "[lzkj] ✅ v12 LZKJFrameProxy hook 已安装（proxy 模式，零 swizzling）");
+void lzkj_hook_install(void) {
+    os_log(OS_LOG_DEFAULT, "[lzkj] ===== v13 三方法 hook 安装 =====");
+
+    /* 1. AVCaptureVideoDataOutput 两个 setSampleBufferDelegate */
+    Class vdo = NSClassFromString(@"AVCaptureVideoDataOutput");
+    if (vdo) {
+        _try_hook(vdo, "setSampleBufferDelegate:queue:",
+                  (IMP)lzkj_setDelegateQ, &g_orig_setDelegateQ);
+        _try_hook(vdo, "setSampleBufferDelegate:",
+                  (IMP)lzkj_setDelegateNQ, &g_orig_setDelegateNQ);
+    }
+
+    /* 2. AVCaptureOutput 基类的 setDelegate: */
+    Class co = NSClassFromString(@"AVCaptureOutput");
+    if (co) {
+        _try_hook(co, "setDelegate:", (IMP)lzkj_setDelegateV, &g_orig_setDelegateV);
+    }
+
+    /* 3. 额外：直接 swizzle IESMMCaptureKit 类的 captureOutput 方法！
+     * 这是四海 dylib 里的做法！直接替换 delegate 类的 didOutput IMP
+     * 用 class_replaceMethod + 改名存原始方法
+     */
+    Class iesmm = NSClassFromString(@"IESMMCaptureKit");
+    if (iesmm) {
+        SEL orig_sel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
+        Method orig_m = class_getInstanceMethod(iesmm, orig_sel);
+        if (orig_m) {
+            /* 给原始方法改个别名存起来 */
+            SEL alias_sel = sel_registerName("lzkj_original_didOutput:didOutputSampleBuffer:fromConnection:");
+            class_addMethod(iesmm, alias_sel, method_getImplementation(orig_m),
+                            method_getTypeEncoding(orig_m));
+            /* 注意：这里我们不替换，只是先存一个别名，确认方法存在 */
+            os_log(OS_LOG_DEFAULT, "[lzkj] ✅ IESMMCaptureKit.didOutput 方法存在，已注册别名");
+        } else {
+            os_log(OS_LOG_DEFAULT, "[lzkj] ⚠️ IESMMCaptureKit 没实现 didOutput（可能父类实现）");
+        }
+    }
+
+    os_log(OS_LOG_DEFAULT, "[lzkj] ===== v13 hook 安装完成 =====");
 }

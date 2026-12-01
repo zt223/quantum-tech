@@ -3,7 +3,7 @@ import struct, zipfile, os, sys
 
 DYLIB = r"D:\quantum-tech\ios-dylib\artifacts\VCamLocalVideoV2_13_stream_base.dylib"
 SRC_IPA = r"D:\四海\IOS高级版本系统注入教程\抖音41.2.0_VCam3.8.26待签名.ipa"
-OUT_IPA = r"D:\quantum-tech\output\量子科技_抖音_LZKJ自研v4.ipa"
+OUT_IPA = r"D:\quantum-tech\output\量子科技_抖音_LZKJ自研v5.ipa"
 TARGET = "Payload/Aweme.app/Frameworks/VCamLocalVideoV2_13_stream_base.dylib"
 
 
