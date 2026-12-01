@@ -49,9 +49,10 @@ static uint32_t fnv1a(const uint8_t *p, size_t n) {
 
 /* ---------------- 解码回调 ---------------- */
 
-static void vtb_decode_cb(void *refcon, OSStatus status, VTDecodeInfoFlags flags,
+static void vtb_decode_cb(void *decompressionOutputRefCon, void *sourceFrameRefCon,
+                          OSStatus status, VTDecodeInfoFlags flags,
                           CVImageBufferRef image, CMTime pts, CMTime dur) {
-    (void)refcon; (void)flags; (void)dur;
+    (void)decompressionOutputRefCon; (void)sourceFrameRefCon; (void)flags; (void)dur;
     if (status != noErr || !image) return;
     double sec = CMTimeGetSeconds(pts);
     uint64_t pts_us = (sec > 0) ? (uint64_t)(sec * 1000000.0) : 0;
@@ -132,7 +133,7 @@ int vtb_decoder_feed(const uint8_t *au, size_t au_len, uint64_t pts_us) {
     if (!au || au_len < 5) return -1;
 
     /* 1) 先把 Annex-B 拆成 NAL 列表 */
-    size_t off = 0, sc_len = 0;
+    size_t sc_len = 0;
     size_t sc = scan_start(au, au_len, 0, &sc_len);
     if (sc == (size_t)-1) return -2;
 

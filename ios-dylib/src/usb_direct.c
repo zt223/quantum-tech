@@ -75,13 +75,21 @@ static void *reader_thread(void *arg) {
                 hjud_frame_t frame;
                 size_t consumed = 0;
                 int rc = hjud_parse(buf, pending, &frame, &consumed);
-                if (rc < 0) {
-                    // 坏帧，跳过 1 字节找下一个 "HJUD"
-                    memmove(buf, buf + 1, pending - 1);
-                    pending--;
+                if (rc == -6) {
+                    // 负载还没收全 —— 等下一包，绝不能丢弃
                     break;
                 }
+                if (rc < 0) {
+                    // 真坏帧：找下一个 "HJUD" 重新同步
+                    size_t i = 1;
+                    while (i + 4 <= pending && memcmp(buf + i, "HJUD", 4) != 0) i++;
+                    memmove(buf, buf + i, pending - i);
+                    pending -= i;
+                    if (pending < HJUD_HEADER_BYTES) break;
+                    continue;
+                }
                 if (g_cb) g_cb(&frame, g_userdata);
+                if (consumed > pending) { pending = 0; break; }
                 memmove(buf, buf + consumed, pending - consumed);
                 pending -= consumed;
             }
