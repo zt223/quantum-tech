@@ -50,14 +50,23 @@ static uint32_t fnv1a(const uint8_t *p, size_t n) {
 
 /* ---------------- 解码回调 ---------------- */
 
+static long g_decoded_frames = 0;
+
 static void vtb_decode_cb(void *decompressionOutputRefCon, void *sourceFrameRefCon,
                           OSStatus status, VTDecodeInfoFlags flags,
                           CVImageBufferRef image, CMTime pts, CMTime dur) {
     (void)decompressionOutputRefCon; (void)sourceFrameRefCon; (void)flags; (void)dur;
-    if (status != noErr || !image) return;
+    if (status != noErr || !image) {
+        os_log(OS_LOG_DEFAULT, "[lzkj] 解码回调失败 status=%d image=%p", (int)status, image);
+        return;
+    }
     double sec = CMTimeGetSeconds(pts);
     uint64_t pts_us = (sec > 0) ? (uint64_t)(sec * 1000000.0) : 0;
     vcam_buffer_push(image, pts_us);
+    g_decoded_frames++;
+    if ((g_decoded_frames & 0x3F) == 1) {
+        os_log(OS_LOG_DEFAULT, "[lzkj] 已解码 %ld 帧", g_decoded_frames);
+    }
 }
 
 /* ---------------- 会话管理 ---------------- */
@@ -181,7 +190,15 @@ int vtb_decoder_feed(const uint8_t *au, size_t au_len, uint64_t pts_us) {
         if (rc != 0) { free(avcc); return rc; }
     }
 
-    if (!g_session || vcl_count == 0) { free(avcc); return 0; }
+    static long g_feed_count = 0;
+    g_feed_count++;
+    if (!g_session || vcl_count == 0) {
+        if ((g_feed_count & 0x1F) == 1) {
+            os_log(OS_LOG_DEFAULT, "[lzkj] feed#%ld au=%d sps=%d pps=%d vcl=%d session=%d",
+                   g_feed_count, (int)au_len, sps ? 1 : 0, pps ? 1 : 0, vcl_count, g_session ? 1 : 0);
+        }
+        free(avcc); return 0;
+    }
 
     /* 2) 拷贝到 CMBlockBuffer（VT 异步解码，不能引用我们的临时内存） */
     CMBlockBufferRef block = NULL;
@@ -211,7 +228,11 @@ int vtb_decoder_feed(const uint8_t *au, size_t au_len, uint64_t pts_us) {
     OSStatus rc = VTDecompressionSessionDecodeFrame(g_session, sample, flags, NULL, &out_flags);
     CFRelease(sample);
 
-    return (rc == noErr) ? 0 : -7;
+    if (rc != noErr) {
+        os_log(OS_LOG_DEFAULT, "[lzkj] VTDecodeFrame 失败 rc=%d", (int)rc);
+        return -7;
+    }
+    return 0;
 }
 
 void vtb_decoder_free(void) {

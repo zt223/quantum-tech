@@ -62,6 +62,11 @@ static void lzkj_didOutput(id self, SEL _cmd, id output,
     }
 
     /* 没有 USB 帧 —— 透传系统摄像头 */
+    static long g_passthrough = 0;
+    g_passthrough++;
+    if ((g_passthrough & 0x3F) == 1) {
+        os_log(OS_LOG_DEFAULT, "[lzkj] didOutput 透传 x%ld (缓冲空)", g_passthrough);
+    }
     if (g_orig_didOutput) g_orig_didOutput(self, _cmd, output, sbuf, connection);
 }
 
