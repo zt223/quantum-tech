@@ -5,6 +5,7 @@ on:
 
 env:
   LIBNAME: VCamLocalVideoV2_13_stream_base
+  INSTALL_PATH: /usr/lib/VCamLocalVideoV2_13_stream_base.dylib
 
 jobs:
   build:
@@ -42,7 +43,7 @@ jobs:
           cmake --build ios-dylib/build-arm64 --verbose
           cmake --build ios-dylib/build-arm64e --verbose
 
-      - name: Merge fat + strip ALL signatures
+      - name: Merge + fix install_name + strip signatures
         run: |
           set -e
           A=ios-dylib/build-arm64/$LIBNAME.dylib
@@ -53,22 +54,25 @@ jobs:
           echo "--- lipo ---"
           lipo -info "$OUT"
 
-          # 关键：剥掉所有签名，让全能签从零签
+          echo "--- 改 install_name ---"
+          # 先签一个临时 ad-hoc 签名（install_name_tool 需要）
+          codesign --force --sign - --timestamp=none "$OUT"
+          install_name_tool -id "$INSTALL_PATH" "$OUT"
+          echo "  install_name -> $INSTALL_PATH"
+
+          echo "--- 剥掉所有签名 ---"
           codesign --remove-signature "$OUT" 2>/dev/null || true
 
-          echo "--- install name (必须是 /usr/lib/...) ---"
+          echo "--- 验证 ---"
+          echo "install name:"
           otool -D "$OUT"
-
-          echo "--- 验证无签名 ---"
-          codesign -dvvv "$OUT" 2>&1 | head -5
           if otool -l "$OUT" | grep -q "cmd LC_CODE_SIGNATURE"; then
             echo "❌ 仍有 LC_CODE_SIGNATURE"
             exit 1
           else
             echo "✅ 无 LC_CODE_SIGNATURE"
           fi
-
-          echo "--- 依赖 ---"
+          echo "依赖:"
           otool -L "$OUT" | head -15
 
       - uses: actions/upload-artifact@v4
