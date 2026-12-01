@@ -43,24 +43,27 @@ static void on_frame(const hjud_frame_t *frame, void *userdata) {
  *
  * 必须用 visibility("default") + used，防止 dead_strip / 默认隐藏把它们干掉。
  */
+/* 注意：C 编译器会自动在符号名前加一个下划线，所以这里源码写
+ * VCamLocalVideoV2（无前导下划线），导出的 Mach-O 符号才是
+ * _VCamLocalVideoV2（一个下划线），与四海原版一致。 */
 __attribute__((visibility("default"), used))
-int _VCamLocalVideoV2 = 1;
+int VCamLocalVideoV2 = 1;
 
 __attribute__((visibility("default"), used))
-int _VCamLocalVideoV2ABIVersion = 326;
+int VCamLocalVideoV2ABIVersion = 326;
 
 __attribute__((visibility("default"), used))
-const char _VCamLocalVideoV2BuildInfo[] =
+const char VCamLocalVideoV2BuildInfo[] =
     "VCam local-video v3.8.26; iOS 14+; USB Direct (lzkj)";
 
 /* LoadMarker: loadcontrol 调用它确认模块已加载并触发初始化。
  * 用最保守的无参无返回约定；内部做幂等初始化，确保 38471 监听起来。 */
 __attribute__((visibility("default"), used))
-void _VCamLocalVideoV2LoadMarker(void) {
+void VCamLocalVideoV2LoadMarker(void) {
     static int done = 0;
     if (done) return;
     done = 1;
-    fprintf(stderr, "[lzkj] _VCamLocalVideoV2LoadMarker 被调用\n");
+    fprintf(stderr, "[lzkj] VCamLocalVideoV2LoadMarker 被调用\n");
     if (!usb_direct_is_running()) {
         usb_direct_start(on_frame, NULL);
     }
