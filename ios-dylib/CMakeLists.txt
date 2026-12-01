@@ -24,11 +24,15 @@ message(STATUS "iOS SDK: ${IOS_SDK_PATH}")
 message(STATUS "Arch:    ${IOS_ARCH}")
 message(STATUS "Min iOS: ${MIN_IOS_VER}")
 
-set(CMAKE_SYSTEM_NAME Darwin)
-set(CMAKE_SYSTEM_PROCESSOR arm64)
+# 告诉 CMake 这是 iOS 交叉编译
+set(CMAKE_SYSTEM_NAME iOS)
 set(CMAKE_OSX_SYSROOT "${IOS_SDK_PATH}")
 set(CMAKE_OSX_ARCHITECTURES "${IOS_ARCH}")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "${MIN_IOS_VER}")
+
+# 让 CMake 知道 iOS 没有 shared library 链接步骤（dylib 特判）
+set(CMAKE_SHARED_LIBRARY_SUFFIX ".dylib")
+set(CMAKE_SHARED_MODULE_SUFFIX ".dylib")
 
 # 源文件
 file(GLOB DYLIB_SOURCES
@@ -42,7 +46,7 @@ target_include_directories(lzkj_vcam PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-# iOS 系统框架（动态查找，编译时不需要 substrate）
+# iOS 系统框架
 target_link_libraries(lzkj_vcam PRIVATE
     "-framework Foundation"
     "-framework AVFoundation"
@@ -56,21 +60,22 @@ target_link_libraries(lzkj_vcam PRIVATE
     "-lpthread"
 )
 
-# ObjC ARC
+# ObjC ARC + 基础警告
 target_compile_options(lzkj_vcam PRIVATE
     -fobjc-arc
     -fPIC
     -Wall
-    "-target ${IOS_ARCH}-apple-ios${MIN_IOS_VER}"
+    -Wno-unused-parameter
 )
 
-# 链接选项：-undefined dynamic_lookup 让运行时再找 substrate 符号
+# -undefined dynamic_lookup: 让 substrate 符号运行时再找
 target_link_options(lzkj_vcam PRIVATE
     "-Wl,-undefined,dynamic_lookup"
-    "-target ${IOS_ARCH}-apple-ios${MIN_IOS_VER}"
+    "-Wl,-dead_strip"
 )
 
 set_target_properties(lzkj_vcam PROPERTIES
     OUTPUT_NAME "lzkj_vcam"
     POSITION_INDEPENDENT_CODE ON
+    MACOSX_BUNDLE OFF
 )
