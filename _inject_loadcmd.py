@@ -1,4 +1,4 @@
-"""LC_LOAD_DYLIB 注入：把主 binary 里不用的 libswift_Concurrency 引用替换成我们的 dylib
+﻿"""LC_LOAD_DYLIB 注入：把主 binary 里不用的 libswift_Concurrency 引用替换成我们的 dylib
 让 dyld 自动加载自研 dylib，绕开 loadcontrol 的 dlopen 机制。"""
 import zipfile, struct, os
 
@@ -6,7 +6,7 @@ IPA = r'D:\四海\IOS高级版本系统注入教程\抖音41.2.0_VCam3.8.26待�
 DYLIB_PATH = '@rpath/VCamLocalVideoV2_13_stream_base.dylib'
 TARGET_OLD = '/usr/lib/swift/libswift_Concurrency.dylib'
 SELF_DYLIB = r'D:\quantum-tech\ios-dylib\artifacts\VCamLocalVideoV2_13_stream_base.dylib'
-OUT_IPA = r'D:\quantum-tech\output\量子科技_抖音_LZKJ自研v17.ipa'
+OUT_IPA = r'D:\quantum-tech\output\量子科技_抖音_LZKJ自研v18.ipa'
 
 
 def find_lc(d, cmd_target):

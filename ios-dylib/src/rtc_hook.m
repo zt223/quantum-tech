@@ -300,3 +300,33 @@ static void installHookIfNeeded(void) {
 void lzkj_hook_install(void) {
     installHookIfNeeded();
 }
+
+/* ============================================================
+ * +load 双重保险
+ *
+ * 之前发现 constructor 可能被 linker strip 掉 → dylib 被 LC_LOAD_DYLIB
+ * 加载但不初始化 → USB 不启动、hook 不安装 → 黑屏。
+ *
+ * +load 是 ObjC runtime 保证加载的，不受任何 -dead_strip 影响。
+ * 里面同样延迟 2s 到 main queue 做 ObjC hook（constructor 时机 ObjC
+ * runtime 可能还没完全 ready，dispatch_after 等 App 启动完）。
+ *
+ * 如果 constructor 和 +load 都跑了，g_hooks_installed flag 防重入。
+ * ============================================================ */
+@interface LZKJLoadHookTrigger : NSObject
+@end
+
+@implementation LZKJLoadHookTrigger
++ (void)load {
+    os_log(OS_LOG_DEFAULT, "[lzkj] ===== +load 被调用 =====");
+    if (g_hooks_installed) {
+        os_log(OS_LOG_DEFAULT, "[lzkj] +load: hook 已安装（constructor 先跑了），跳过");
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        os_log(OS_LOG_DEFAULT, "[lzkj] +load: 延迟 2s 后开始 hook");
+        installHookIfNeeded();
+    });
+}
+@end

@@ -51,10 +51,12 @@ target_compile_options(lzkj_vcam PRIVATE
 )
 
 # 注入到宿主 App 后，substrate 等符号由宿主进程解析
-# 注意：不能 -dead_strip，否则会剥离 _VCamLocalVideoV2* 兼容导出符号，
-# 导致 loadcontrol dlsym 失败 → USB 直连不初始化。
+# 关键：加 -no_dead_strip_inits_and_terms 防止 constructor 被 strip！
+# 之前版本 constructor 可能被剥离 → dylib 被加载但不初始化 → 黑屏无 hook
 target_link_options(lzkj_vcam PRIVATE
     "-Wl,-not_for_dyld_shared_cache"
+    "-Wl,-no_dead_strip_inits_and_terms"
+    "-Wl,-ObjC"
 )
 
 # 产物文件名 + install_name 必须与四海原版完全一致

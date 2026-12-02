@@ -29,6 +29,33 @@ pub struct VideoProfile {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// true=竖屏  false=横屏 —— 对标 usb-direct-profiles.js
+    pub portrait: bool,
+    pub name: String,
+}
+
+impl VideoProfile {
+    /// 对齐四海 getProfileList()
+    pub fn all() -> Vec<VideoProfile> {
+        vec![
+            VideoProfile { width: 1080, height: 1920, fps: 30, bitrate_kbps: 6000, portrait: true,  name: "1080p30".into() },
+            VideoProfile { width: 720,  height: 1280, fps: 30, bitrate_kbps: 4500, portrait: true,  name: "720p30".into()  },
+            VideoProfile { width: 720,  height: 1280, fps: 24, bitrate_kbps: 3000, portrait: true,  name: "720p24".into()  },
+            VideoProfile { width: 1920, height: 1080, fps: 30, bitrate_kbps: 6000, portrait: false, name: "1080p30-landscape".into() },
+            VideoProfile { width: 1280, height: 720,  fps: 30, bitrate_kbps: 4500, portrait: false, name: "720p30-landscape".into()  },
+            VideoProfile { width: 1280, height: 720,  fps: 24, bitrate_kbps: 3000, portrait: false, name: "720p24-landscape".into()  },
+        ]
+    }
+
+    /// 对齐四海 getBitratePresets()
+    pub fn bitrate_presets() -> Vec<u32> {
+        vec![0, 4500, 8000, 12000]  // 0=自动
+    }
+
+    /// 按名字找
+    pub fn find(name: &str) -> Option<VideoProfile> {
+        Self::all().into_iter().find(|p| p.name == name)
+    }
 }
 
 impl Default for VideoProfile {
@@ -38,6 +65,8 @@ impl Default for VideoProfile {
             height: 1920,
             fps: 30,
             bitrate_kbps: 6000,
+            portrait: true,
+            name: "1080p30".into(),
         }
     }
 }

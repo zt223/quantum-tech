@@ -23,7 +23,7 @@
 //! PC 端先用 16 字节 LE 头 usbmux 协议连上 iPhone :38471，然后发 HJUD 帧
 
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -162,6 +162,17 @@ impl Frame {
 
 // ============ 发送会话 ============
 
+/// 心跳参数 —— 1:1 对齐四海 usb-direct-stable-sender.js L52-72
+pub const HEARTBEAT_INTERVAL_MS: u64 = 2000;   // USB_DIRECT_HEARTBEAT_INTERVAL_MS
+pub const HEARTBEAT_TIMEOUT_MS: u64 = 7000;    // USB_DIRECT_HEARTBEAT_TIMEOUT_MS
+pub const RESYNC_HELLO_TIMEOUT_MS: u64 = 240;  // USB_DIRECT_RESYNC_HELLO_TIMEOUT_MS
+
+/// 断线重连参数 —— 对齐四海 openTunnelAndHello 重试
+pub const RECONNECT_BASE_INTERVAL_MS: u64 = 1000;   // 初始 1s
+pub const RECONNECT_MAX_INTERVAL_MS: u64 = 30000;   // 最大 30s
+pub const RECONNECT_MAX_ATTEMPTS: u32 = 0;          // 0 = 无限重试
+pub const HELLO_TIMEOUT_MS: u64 = 5000;
+
 #[derive(Clone)]
 pub struct Session {
     state: Arc<Mutex<Option<SessionInner>>>,
@@ -175,13 +186,59 @@ struct SessionInner {
     bytes_sent: u64,
     video_frames: u64,
     audio_packets: u64,
+    hello_accepted: bool,
+    // 心跳 —— 对齐四海 this.lastPongAt / this.lastPingAt
+    last_ping_at: u64,
+    last_pong_at: u64,
+    // 接收线程句柄（用于停止）
+    recv_handle: Option<std::thread::JoinHandle<()>>,
+    // 心跳线程句柄
+    hb_handle: Option<std::thread::JoinHandle<()>>,
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    // 断线重连
+    is_dead: bool,                       // 心跳超时标记
+    reconnect_attempts: u32,             // 重连尝试次数
+    // 线程间共享（Atomic）
+    dead_flag: Arc<std::sync::atomic::AtomicBool>,       // 心跳超时 / recv 断连 → true
+    last_pong_micros: Arc<std::sync::atomic::AtomicU64>, // recv 收到 PONG → 更新
+}
+
+/// HELLO 协商配置 —— 1:1 对齐四海 usb-direct-stable-sender.js
+#[derive(Debug, Clone)]
+pub struct HelloConfig {
+    pub codec: String,       // "h264-annexb"
+    pub audio: String,       // "pcm_s16le"
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub sample_rate: u32,    // 48000
+    pub channels: u32,       // 2
+}
+
+impl Default for HelloConfig {
+    fn default() -> Self {
+        Self {
+            codec: "h264-annexb".into(),
+            audio: "pcm_s16le".into(),
+            width: 1080,
+            height: 1920,
+            fps: 30,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+        }
+    }
 }
 
 impl Session {
     pub fn new() -> Self { Self { state: Arc::new(Mutex::new(None)) } }
 
-    /// 建立 USB 直连会话：usbmux → :38471 → HELLO 握手
+    /// 建立 USB 直连会话：usbmux → :38471 → HELLO 握手 → 等 HELLO_ACK
+    /// 1:1 对齐四海 openTunnelAndHello / openTunnelAndHelloOnce
     pub fn start(&self, device_id: u32) -> QuantumResult<()> {
+        self.start_with_config(device_id, HelloConfig::default())
+    }
+
+    pub fn start_with_config(&self, device_id: u32, cfg: HelloConfig) -> QuantumResult<()> {
         self.stop();
 
         let mut mux = UsbMuxConnection::connect(device_id, PORT, 5000)?;
@@ -190,17 +247,62 @@ impl Session {
 
         let generation = rand::random::<u32>() | 1;
 
-        // 发 HELLO 帧（JSON 负载宣告接收端能力）
+        // 发 HELLO 帧 —— 1:1 对齐四海 usb-direct-stable-sender.js L1540-1548
+        let hello_json = serde_json::json!({
+            "codec": cfg.codec,
+            "audio": cfg.audio,
+            "width": cfg.width,
+            "height": cfg.height,
+            "fps": cfg.fps,
+            "sample_rate": cfg.sample_rate,
+            "channels": cfg.channels,
+        }).to_string();
+
         let hello = Frame {
             frame_type: FrameType::Hello,
             flags: FrameFlags::default(),
             generation,
             sequence: 0,
             pts_us: now_micros(),
-            payload: br#"{"Hello":true,"version":1}"#.to_vec(),
+            payload: hello_json.into_bytes(),
         };
         stream.write_all(&hello.encode())?;
         stream.flush()?;
+
+        // 等 HELLO_ACK（超时 5s，对齐 USB_DIRECT_HELLO_TIMEOUT_MS）
+        let hello_accepted = match self.wait_for_hello_ack(&mut stream, generation, 5000) {
+            Ok(()) => {
+                log::info!("HELLO_ACK received, generation={}", generation);
+                true
+            }
+            Err(e) => {
+                log::warn!("HELLO_ACK timeout/error: {} (continuing anyway)", e);
+                false  // 有些旧版 dylib 不回 HELLO_ACK，跳过也能推
+            }
+        };
+
+        // clone stream 给各线程
+        let recv_stream = stream.try_clone()?;
+        let hb_stream = stream.try_clone()?;
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dead_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_pong_micros = Arc::new(std::sync::atomic::AtomicU64::new(now_micros()));
+
+        // 启动接收线程（处理 PONG / HELLO_ACK 等）
+        let recv_stop = stop_flag.clone();
+        let recv_pong = last_pong_micros.clone();
+        let recv_dead = dead_flag.clone();
+        let recv_handle = std::thread::spawn(move || {
+            Self::recv_loop(recv_stream, generation, recv_stop, recv_pong, recv_dead);
+        });
+
+        // 启动心跳线程 —— 对齐四海 startHeartbeat()
+        let hb_stop = stop_flag.clone();
+        let hb_pong = last_pong_micros.clone();
+        let hb_dead = dead_flag.clone();
+        let hb_handle = std::thread::spawn(move || {
+            Self::heartbeat_loop(hb_stream, generation, hb_stop, hb_pong, hb_dead);
+        });
 
         let mut state = self.state.lock().unwrap();
         *state = Some(SessionInner {
@@ -211,9 +313,203 @@ impl Session {
             bytes_sent: (HEADER_BYTES as u64) + (hello.payload.len() as u64),
             video_frames: 0,
             audio_packets: 0,
+            hello_accepted,
+            last_ping_at: 0,
+            last_pong_at: now_micros(),  // 初始化为"最近活过"
+            recv_handle: Some(recv_handle),
+            hb_handle: Some(hb_handle),
+            stop_flag,
+            is_dead: false,
+            reconnect_attempts: 0,
+            dead_flag,
+            last_pong_micros,
         });
 
         Ok(())
+    }
+
+    /// 心跳超时标记 Session 已死（供外部或自动重连线程检测）
+    pub fn mark_dead(&self) {
+        if let Some(ref mut inner) = *self.state.lock().unwrap() {
+            inner.is_dead = true;
+            log::warn!("Session marked dead");
+        }
+    }
+
+    /// 检测 Session 是否已死（心跳超时）
+    pub fn is_dead(&self) -> bool {
+        self.state.lock().unwrap().as_ref().map_or(false, |s| s.is_dead)
+    }
+
+    /// 自动重连循环 —— 对齐四海 openTunnelAndHello 指数退避重试
+    /// 阻塞式调用，返回时连接已建立或达到最大重试次数
+    pub fn start_with_reconnect(&self, device_id: u32, cfg: HelloConfig) -> QuantumResult<()> {
+        let mut attempts: u32 = 0;
+        let mut interval_ms = RECONNECT_BASE_INTERVAL_MS;
+
+        loop {
+            attempts += 1;
+            log::info!("USB direct connect attempt #{}{}",
+                attempts,
+                if RECONNECT_MAX_ATTEMPTS > 0 { format!("/{}", RECONNECT_MAX_ATTEMPTS) } else { String::new() });
+
+            match self.start_with_config(device_id, cfg.clone()) {
+                Ok(()) => {
+                    log::info!("USB direct connected after {} attempts", attempts);
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::warn!("USB direct connect failed: {} (retry in {}ms)", e, interval_ms);
+
+                    if RECONNECT_MAX_ATTEMPTS > 0 && attempts >= RECONNECT_MAX_ATTEMPTS {
+                        return Err(QuantumError::UsbError(format!(
+                            "USB direct connect failed after {} attempts: {}", attempts, e)));
+                    }
+
+                    // 指数退避（1s → 2s → 4s → ... → max）
+                    std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+                    interval_ms = std::cmp::min(interval_ms * 2, RECONNECT_MAX_INTERVAL_MS);
+                }
+            }
+        }
+    }
+
+    /// 接收线程：处理 PONG / HELLO_ACK / ERROR / 其他控制帧
+    fn recv_loop(
+        mut stream: TcpStream,
+        expected_gen: u32,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        last_pong: Arc<std::sync::atomic::AtomicU64>,
+        dead: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let mut buf = Vec::new();
+        stream.set_read_timeout(Some(std::time::Duration::from_millis(500))).ok();
+
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut chunk = [0u8; 4096];
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    log::warn!("recv_loop: peer closed");
+                    dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some((frame, consumed)) = Frame::parse_one(&buf) {
+                        buf.drain(..consumed);
+                        // PONG 更新 last_pong（心跳线程用来判断超时）
+                        if frame.frame_type == FrameType::Pong && frame.generation == expected_gen {
+                            last_pong.store(now_micros(), std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Self::handle_incoming_frame(frame, expected_gen);
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(_) => {
+                    dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_incoming_frame(frame: Frame, expected_gen: u32) {
+        if frame.generation != expected_gen {
+            log::warn!("recv: generation mismatch (got {}, expected {}), skipping", frame.generation, expected_gen);
+            return;
+        }
+        match frame.frame_type {
+            FrameType::Pong => {
+                // lastPongAt = Date.now() —— 对齐 L1684
+                let now = now_micros();
+                log::debug!("recv: PONG ({} us)", now);
+            }
+            FrameType::HelloAck => {
+                let json = String::from_utf8_lossy(&frame.payload);
+                log::info!("recv: HELLO_ACK payload={}", json);
+            }
+            FrameType::Error => {
+                let json = String::from_utf8_lossy(&frame.payload);
+                log::error!("recv: ERROR payload={}", json);
+            }
+            FrameType::End => {
+                log::warn!("recv: END from peer");
+            }
+            _ => {}  // 忽略其他
+        }
+    }
+
+    /// 心跳线程 —— 对齐四海 startHeartbeat() L5167-5179
+    /// 每 2s 发 PING，7s 没 PONG 就设 dead_flag=true
+    fn heartbeat_loop(
+        mut stream: TcpStream,
+        generation: u32,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        last_pong: Arc<std::sync::atomic::AtomicU64>,
+        dead: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        log::info!("heartbeat_loop: start (interval={}ms, timeout={}ms)", HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS);
+
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            // 等 HEARTBEAT_INTERVAL
+            std::thread::sleep(std::time::Duration::from_millis(HEARTBEAT_INTERVAL_MS));
+
+            if stop.load(std::sync::atomic::Ordering::Relaxed) { break; }
+
+            // 超时检查 —— 对齐四海 L5172-5173
+            let last_pong_us = last_pong.load(std::sync::atomic::Ordering::Relaxed);
+            let elapsed_ms = now_micros().saturating_sub(last_pong_us) / 1000;
+            if elapsed_ms > HEARTBEAT_TIMEOUT_MS {
+                log::error!("heartbeat: PONG timeout after {}ms, session dead", elapsed_ms);
+                dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+
+            // 发 PING —— 对齐 sendHeartbeat() L5186
+            let ping = Frame {
+                frame_type: FrameType::Ping,
+                flags: FrameFlags::default(),
+                generation,
+                sequence: 0,  // control frames 不占 sequence
+                pts_us: now_micros(),
+                payload: Vec::new(),
+            };
+            if stream.write_all(&ping.encode()).is_err() || stream.flush().is_err() {
+                log::warn!("heartbeat: PING send failed, marking dead");
+                dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            log::debug!("heartbeat: PING sent");
+        }
+        log::info!("heartbeat_loop: stop");
+    }
+
+    fn wait_for_hello_ack(&self, stream: &mut TcpStream, expected_gen: u32, timeout_ms: u64) -> QuantumResult<()> {
+        use std::time::Instant;
+        let start = Instant::now();
+        let mut buf = Vec::new();
+        // 设超时
+        stream.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms))).ok();
+
+        while (start.elapsed().as_millis() as u64) < timeout_ms {
+            let mut chunk = [0u8; 4096];
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    // 尝试解析所有完整帧
+                    while let Some((frame, consumed)) = Frame::parse_one(&buf) {
+                        buf.drain(..consumed);
+                        if frame.frame_type == FrameType::HelloAck && frame.generation == expected_gen {
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
+            }
+        }
+        Err(QuantumError::UsbError("HELLO_ACK timeout".into()))
     }
 
     /// 发 VIDEO 帧（Annex-B H.264 访问单元）
@@ -268,20 +564,38 @@ impl Session {
 
     /// 停止：发 END 帧
     pub fn stop(&self) {
+        // 先置 stop flag（让线程退出循环）
+        let (stop_flag, recv_handle, hb_handle) = {
+            let mut guard = self.state.lock().unwrap();
+            if let Some(ref mut inner) = *guard {
+                let end = Frame {
+                    frame_type: FrameType::End,
+                    flags: FrameFlags::default(),
+                    generation: inner.generation,
+                    sequence: inner.sequence,
+                    pts_us: now_micros(),
+                    payload: Vec::new(),
+                };
+                let _ = inner.stream.write_all(&end.encode());
+                let _ = inner.stream.flush();
+                let _ = inner.stream.shutdown(std::net::Shutdown::Both);
+                let stop = inner.stop_flag.clone();
+                let recv = inner.recv_handle.take();
+                let hb = inner.hb_handle.take();
+                (stop, recv, hb)
+            } else {
+                return;
+            }
+        };
+
+        stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        // drop guard 后 join 线程（避免死锁）
+        if let Some(h) = recv_handle { let _ = h.join(); }
+        if let Some(h) = hb_handle { let _ = h.join(); }
+
+        // 最后清除 state
         let mut guard = self.state.lock().unwrap();
-        if let Some(ref mut inner) = *guard {
-            let end = Frame {
-                frame_type: FrameType::End,
-                flags: FrameFlags::default(),
-                generation: inner.generation,
-                sequence: inner.sequence,
-                pts_us: now_micros(),
-                payload: Vec::new(),
-            };
-            let _ = inner.stream.write_all(&end.encode());
-            let _ = inner.stream.flush();
-            let _ = inner.stream.shutdown(std::net::Shutdown::Both);
-        }
         *guard = None;
     }
 
