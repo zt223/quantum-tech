@@ -1,8 +1,17 @@
 /*
- * vcam_bridge.m —— dylib 入口：起 USB 直连监听 → HJUD 解帧 → VT 解码 → 帧缓冲
- *                 同时安装摄像头采集 hook
+ * vcam_bridge.m —— dylib 入口
+ *
+ * 修 v19：constructor 里绝对不能做 ObjC runtime 操作！
+ *   constructor 在 dyld load 阶段执行，此时 ObjC runtime 可能还没
+ *   完全初始化好。objc_getClassList 等函数会加 runtime lock，
+ *   如果此时 runtime 正在加载类 → 死锁 → App 启动黑屏卡死！
+ *
+ *   解法：constructor 里只做纯 C 初始化（无 ObjC 消息），
+ *   用 dispatch_async 把 ObjC 相关操作（hook 安装、NSNotification）
+ *   扔到主线程空闲时执行（等 ObjC runtime ready）。
  */
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 
 #include <os/log.h>
 #include "hjud.h"
@@ -39,14 +48,7 @@ static void on_frame(const hjud_frame_t *frame, void *userdata) {
 /* ===== 兼容四海 loadcontrol 的导出符号 =====
  * VCamLocalVideoV2 是动态加载的 dylib，四海原版导出这 4 个符号，
  * loadcontrol 通过 dlopen + dlsym 它们来识别/初始化 VCam 模块。
- * 自研版缺了这些符号 → loadcontrol 判定模块无效 → 不启动 USB 直连
- * → iPhone 端 38471 不监听 → PC 端报 "iPhone not in VCam mode"。
- *
- * 必须用 visibility("default") + used，防止 dead_strip / 默认隐藏把它们干掉。
  */
-/* 注意：C 编译器会自动在符号名前加一个下划线，所以这里源码写
- * VCamLocalVideoV2（无前导下划线），导出的 Mach-O 符号才是
- * _VCamLocalVideoV2（一个下划线），与四海原版一致。 */
 __attribute__((visibility("default"), used))
 int VCamLocalVideoV2 = 1;
 
@@ -57,8 +59,6 @@ __attribute__((visibility("default"), used))
 const char VCamLocalVideoV2BuildInfo[] =
     "VCam local-video v3.8.26; iOS 14+; USB Direct (lzkj)";
 
-/* LoadMarker: loadcontrol 调用它确认模块已加载并触发初始化。
- * 用最保守的无参无返回约定；内部做幂等初始化，确保 38471 监听起来。 */
 __attribute__((visibility("default"), used))
 void VCamLocalVideoV2LoadMarker(void) {
     static int done = 0;
@@ -70,20 +70,37 @@ void VCamLocalVideoV2LoadMarker(void) {
     }
 }
 
+/*
+ * 所有 ObjC 相关初始化放到这里，由 constructor dispatch 过来
+ * 此时 ObjC runtime 已经 ready（dispatch_async 到 main queue）
+ */
+static void lzkj_objc_init(void) {
+    os_log(OS_LOG_DEFAULT, "[lzkj] ===== ObjC runtime ready，开始 hook =====");
+    lzkj_hook_install();
+    os_log(OS_LOG_DEFAULT, "[lzkj] ===== hook 安装完毕 =====");
+}
+
 __attribute__((constructor))
 static void lzkj_dylib_init(void) {
-    os_log(OS_LOG_DEFAULT, "[lzkj] ===== 量子科技 VCam 启动 =====");
+    os_log(OS_LOG_DEFAULT, "[lzkj] ===== 量子科技 VCam v19 启动 =====");
 
+    /* 1. 纯 C 初始化 —— constructor 安全 */
     vtb_decoder_init();
-    lzkj_hook_install();
 
+    /* 2. USB 直连监听 —— 纯 C socket，constructor 安全 */
     if (usb_direct_start(on_frame, NULL) == 0) {
         os_log(OS_LOG_DEFAULT, "[lzkj] USB 直连监听 127.0.0.1:%d", HJUD_PORT);
     } else {
-        os_log(OS_LOG_DEFAULT, "[lzkj] USB 直连监听失败");
+        os_log(OS_LOG_DEFAULT, "[lzkj] USB 直连监听失败（可能已在运行）");
     }
 
-    os_log(OS_LOG_DEFAULT, "[lzkj] ===== 初始化完成 =====");
+    /* 3. ObjC 相关操作（hook_class_tree 里有 objc_getClassList！）
+     *    必须 dispatch 到 main queue，等 ObjC runtime ready 再执行 */
+    dispatch_async(dispatch_get_main_queue(), ^{
+        lzkj_objc_init();
+    });
+
+    os_log(OS_LOG_DEFAULT, "[lzkj] ===== constructor 完成，ObjC init 已排队 =====");
 }
 
 __attribute__((destructor))
