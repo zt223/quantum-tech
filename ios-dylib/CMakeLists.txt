@@ -38,6 +38,7 @@ target_link_libraries(lzkj_vcam PRIVATE
     "-framework CoreFoundation"
     "-framework AudioToolbox"
     "-framework QuartzCore"
+    "-framework CoreGraphics"
     "-framework UIKit"
 )
 
