@@ -98,13 +98,13 @@ static NSMutableDictionary *g_origImpTable = nil;
  * 没有那份附件 → 拿到 NULL → CFRelease(NULL) → CoreFoundation 断言 → 杀进程。
  * 相机真实帧上有这个附件，所以透传从不崩。
  * ============================================================ */
-static void lzkj_attach_copy_cb(const void *key, const void *value, void *ctx) {
+static void __attribute__((unused)) lzkj_attach_copy_cb(const void *key, const void *value, void *ctx) {
     CMSampleBufferRef dst = (CMSampleBufferRef)ctx;
     if (!key || !value || !dst) return;
     CMSetAttachment(dst, (CFStringRef)key, (CFTypeRef)value, kCMAttachmentMode_ShouldPropagate);
 }
 
-static void lzkj_inherit_camera_attachments(CMSampleBufferRef src, CMSampleBufferRef dst) {
+static void __attribute__((unused)) lzkj_inherit_camera_attachments(CMSampleBufferRef src, CMSampleBufferRef dst) {
     if (!src || !dst) return;
 
     /* 1) sample 级附件整份抄过来（相机内参通常就在这里） */
@@ -147,6 +147,63 @@ static int lzkj_fmt_compatible(OSType a, OSType b) {
     return av && bv;
 }
 
+/* 单个平面：等比缩放到目标平面，四周补黑边。
+ * bpp    —— 每像素采样字节数（Y=1 / UV=2）
+ * fill   —— 黑边填充值（limited range: Y=16, UV=128）
+ *
+ * v32：素材分辨率不再有任何限制。任意尺寸/任意比例都能写进相机 buffer，
+ *      等比缩放 + 居中黑边，不变形。同尺寸时走整行 memcpy 快路径。 */
+static void lzkj_blit_plane_fit(const uint8_t *sp, size_t srow,
+                                uint8_t *dp, size_t drow,
+                                size_t sw, size_t sh,
+                                size_t dw, size_t dh,
+                                int bpp, uint8_t fill) {
+    if (!sp || !dp || sw == 0 || sh == 0 || dw == 0 || dh == 0) return;
+
+    memset(dp, fill, drow * dh);
+
+    size_t newW, newH;
+    if ((uint64_t)sw * dh >= (uint64_t)sh * dw) {   /* 源更宽 → 以宽为准 */
+        newW = dw;
+        newH = (size_t)((uint64_t)sh * dw / sw);
+    } else {                                        /* 源更高 → 以高为准 */
+        newH = dh;
+        newW = (size_t)((uint64_t)sw * dh / sh);
+    }
+    if (newW > dw) newW = dw;
+    if (newH > dh) newH = dh;
+    if (newW == 0 || newH == 0) return;
+
+    size_t x0 = (dw - newW) / 2;
+    size_t y0 = (dh - newH) / 2;
+
+    /* 快路径：尺寸完全一致且无偏移 */
+    if (newW == sw && newH == sh && x0 == 0 && y0 == 0) {
+        size_t want = sw * (size_t)bpp;
+        size_t n = want < drow ? want : drow;
+        for (size_t y = 0; y < sh; ++y) memcpy(dp + y * drow, sp + y * srow, n);
+        return;
+    }
+
+    uint64_t stepX = ((uint64_t)sw << 32) / newW;
+    uint64_t stepY = ((uint64_t)sh << 32) / newH;
+
+    for (size_t y = 0; y < newH; ++y) {
+        const uint8_t *s = sp + (size_t)(((uint64_t)y * stepY) >> 32) * srow;
+        uint8_t *d = dp + (y + y0) * drow + x0 * (size_t)bpp;
+        uint64_t fx = 0;
+        if (bpp == 1) {
+            for (size_t x = 0; x < newW; ++x, fx += stepX) d[x] = s[fx >> 32];
+        } else {
+            for (size_t x = 0; x < newW; ++x, fx += stepX) {
+                size_t sx = (size_t)(fx >> 32) * 2;
+                d[x * 2]     = s[sx];
+                d[x * 2 + 1] = s[sx + 1];
+            }
+        }
+    }
+}
+
 static int lzkj_blit_pixels(CVPixelBufferRef src, CVPixelBufferRef dst) {
     if (!src || !dst) return -1;
     if (!lzkj_fmt_compatible(CVPixelBufferGetPixelFormatType(src),
@@ -154,7 +211,7 @@ static int lzkj_blit_pixels(CVPixelBufferRef src, CVPixelBufferRef dst) {
 
     size_t sw = CVPixelBufferGetWidth(src),  sh = CVPixelBufferGetHeight(src);
     size_t dw = CVPixelBufferGetWidth(dst),  dh = CVPixelBufferGetHeight(dst);
-    if (sw != dw || sh != dh) return -3;
+    if (sw == 0 || sh == 0 || dw == 0 || dh == 0) return -3;
 
     CVReturn r1 = CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
     if (r1 != kCVReturnSuccess) return -4;
@@ -164,31 +221,37 @@ static int lzkj_blit_pixels(CVPixelBufferRef src, CVPixelBufferRef dst) {
         return -5;
     }
 
-    if (CVPixelBufferIsPlanar(src)) {
+    if (CVPixelBufferIsPlanar(src) && CVPixelBufferIsPlanar(dst)) {
         size_t np = CVPixelBufferGetPlaneCount(src);
+        size_t npd = CVPixelBufferGetPlaneCount(dst);
+        if (npd < np) np = npd;
         for (size_t p = 0; p < np; ++p) {
             const uint8_t *sp = CVPixelBufferGetBaseAddressOfPlane(src, p);
             uint8_t *dp       = CVPixelBufferGetBaseAddressOfPlane(dst, p);
-            size_t srow = CVPixelBufferGetBytesPerRowOfPlane(src, p);
-            size_t drow = CVPixelBufferGetBytesPerRowOfPlane(dst, p);
-            size_t ph   = CVPixelBufferGetHeightOfPlane(src, p);
             if (!sp || !dp) continue;
-            size_t n = srow < drow ? srow : drow;   /* 行宽取小，避免写越界 */
-            for (size_t y = 0; y < ph; ++y) {
-                memcpy(dp + y * drow, sp + y * srow, n);
-            }
+            lzkj_blit_plane_fit(sp,
+                                CVPixelBufferGetBytesPerRowOfPlane(src, p),
+                                dp,
+                                CVPixelBufferGetBytesPerRowOfPlane(dst, p),
+                                CVPixelBufferGetWidthOfPlane(src, p),
+                                CVPixelBufferGetHeightOfPlane(src, p),
+                                CVPixelBufferGetWidthOfPlane(dst, p),
+                                CVPixelBufferGetHeightOfPlane(dst, p),
+                                p == 0 ? 1 : 2,
+                                p == 0 ? 16 : 128);
         }
-    } else {
+    } else if (!CVPixelBufferIsPlanar(src) && !CVPixelBufferIsPlanar(dst)) {
         const uint8_t *sp = CVPixelBufferGetBaseAddress(src);
         uint8_t *dp       = CVPixelBufferGetBaseAddress(dst);
         size_t srow = CVPixelBufferGetBytesPerRow(src);
         size_t drow = CVPixelBufferGetBytesPerRow(dst);
-        if (sp && dp) {
-            size_t n = srow < drow ? srow : drow;
-            for (size_t y = 0; y < sh; ++y) {
-                memcpy(dp + y * drow, sp + y * srow, n);
-            }
-        }
+        int bpp = (sw > 0 && (srow % sw) == 0) ? (int)(srow / sw) : 4;
+        if (bpp < 1) bpp = 4;
+        lzkj_blit_plane_fit(sp, srow, dp, drow, sw, sh, dw, dh, bpp, 0);
+    } else {
+        CVPixelBufferUnlockBaseAddress(dst, 0);
+        CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+        return -6;   /* 平面性不一致（一边 planar 一边 packed） */
     }
 
     CVPixelBufferUnlockBaseAddress(dst, 0);
@@ -355,10 +418,12 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
 
             ++g_replaced;
             if (g_replaced == 1 || (g_replaced % 100) == 0) {
-                os_log(OS_LOG_DEFAULT, "[lzkj][v31] ✅ 写入相机帧 #%ld %zux%zu mem=%.0fMB",
-                       g_replaced,
-                       camPx ? CVPixelBufferGetWidth((CVPixelBufferRef)camPx) : 0,
-                       camPx ? CVPixelBufferGetHeight((CVPixelBufferRef)camPx) : 0,
+                size_t uw = CVPixelBufferGetWidth(usbPx), uh = CVPixelBufferGetHeight(usbPx);
+                size_t cw = camPx ? CVPixelBufferGetWidth((CVPixelBufferRef)camPx) : 0;
+                size_t ch = camPx ? CVPixelBufferGetHeight((CVPixelBufferRef)camPx) : 0;
+                os_log(OS_LOG_DEFAULT, "[lzkj][v32] ✅ 写入相机帧 #%ld USB=%zux%zu 相机=%zux%zu %{public}s mem=%.0fMB",
+                       g_replaced, uw, uh, cw, ch,
+                       (uw == cw && uh == ch) ? "直写" : "等比缩放",
                        lzkj_resident_mb());
             }
             CVBufferRelease(usbPx);
@@ -368,7 +433,7 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
         ++g_blit_err;
         if (g_blit_err <= 3 || (g_blit_err % 60) == 0) {
             os_log(OS_LOG_DEFAULT,
-                   "[lzkj][v31] ⚠️ 写入相机帧失败 rc=%d USB=%zux%zu pf=%u 相机=%zux%zu pf=%u → 回退造帧(#%ld)",
+                   "[lzkj][v32] ⚠️ 写入相机帧失败 rc=%d USB=%zux%zu pf=%u 相机=%zux%zu pf=%u → 透传真机画面(#%ld)",
                    rc,
                    CVPixelBufferGetWidth(usbPx), CVPixelBufferGetHeight(usbPx),
                    (unsigned)CVPixelBufferGetPixelFormatType(usbPx),
@@ -379,96 +444,15 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
         }
     }
 
-    if (usbPx && state->replacementEnabled && !g_force_passthrough) {
-        /* v28：缓存格式描述。以前每帧都 CMVideoFormatDescriptionCreateForImageBuffer，
-         * 20fps 下会持续产生临时对象，加重内存压力（曾直接把 App 拖到 Jetsam）。 */
-        static CMVideoFormatDescriptionRef s_usbFmt = NULL;
-        static size_t s_w = 0, s_h = 0;
-        static OSType s_pf = 0;
+    /* v32：写像素失败（格式不兼容等）→ 不伪造 CMSampleBuffer，直接透传真机画面。
+     * 伪造帧是 v21~v30 全部崩溃/黑屏的根源，四海原版从不这么做。 */
+    if (usbPx) CVBufferRelease(usbPx);
 
-        size_t w  = CVPixelBufferGetWidth(usbPx);
-        size_t h  = CVPixelBufferGetHeight(usbPx);
-        OSType pf = CVPixelBufferGetPixelFormatType(usbPx);
-
-        if (!s_usbFmt || w != s_w || h != s_h || pf != s_pf) {
-            if (s_usbFmt) { CFRelease(s_usbFmt); s_usbFmt = NULL; }
-            OSStatus fs = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, usbPx, &s_usbFmt);
-            if (fs != noErr || !s_usbFmt) {
-                os_log(OS_LOG_DEFAULT, "[lzkj][v28] ⚠️ CMVideoFormatDescriptionCreate err=%d", (int)fs);
-                s_usbFmt = NULL;
-            } else {
-                s_w = w; s_h = h; s_pf = pf;
-                size_t cw = 0, ch = 0;
-                CVImageBufferRef camPx = sampleBuffer ? CMSampleBufferGetImageBuffer(sampleBuffer) : NULL;
-                if (camPx) { cw = CVPixelBufferGetWidth(camPx); ch = CVPixelBufferGetHeight(camPx); }
-                os_log(OS_LOG_DEFAULT, "[lzkj][v28] 替换格式描述就绪 USB=%zux%zu 相机=%zux%zu pf=%u mem=%.0fMB",
-                       w, h, cw, ch, (unsigned)pf, lzkj_resident_mb());
-            }
-        }
-
-        /* v30：优先沿用相机那一帧自己的格式描述。
-         * 尺寸/像素格式匹配时，下游拿到的是它自己配置的那套描述，
-         * 不会有任何"外来格式"的差异；不匹配才回退到自建描述。 */
-        CMFormatDescriptionRef fmtUse = NULL;
-        if (sampleBuffer) {
-            CMFormatDescriptionRef camFmt = CMSampleBufferGetFormatDescription(sampleBuffer);
-            if (camFmt && CMVideoFormatDescriptionMatchesImageBuffer(camFmt, usbPx)) {
-                fmtUse = camFmt;
-            }
-        }
-        if (!fmtUse) fmtUse = s_usbFmt;
-
-        if (fmtUse) {
-            CMSampleTimingInfo timing = {
-                .duration = CMTimeMake(1, 30),
-                .presentationTimeStamp = sampleBuffer
-                    ? CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                    : CMClockGetTime(CMClockGetHostTimeClock()),
-                .decodeTimeStamp = kCMTimeInvalid,
-            };
-            CMSampleBufferRef newSB = NULL;
-            OSStatus s = CMSampleBufferCreateForImageBuffer(
-                kCFAllocatorDefault, usbPx, true, NULL, NULL, fmtUse, &timing, &newSB);
-
-            if (s == noErr && newSB != NULL) {
-                /* 关键：继承相机帧的附件（相机内参等），否则 veSDK CFRelease(NULL) 崩 */
-                lzkj_inherit_camera_attachments(sampleBuffer, newSB);
-
-                typedef void (*DidOutputFn)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *);
-                ((DidOutputFn)state->originalDidOutputIMP)(self, _cmd, output, newSB, connection);
-
-                ++g_replaced;
-                if (g_replaced == 1 || (g_replaced % 100) == 0) {
-                    os_log(OS_LOG_DEFAULT, "[lzkj][v30] ✅ 替换 USB 帧 #%ld %zux%zu 相机fmt=%d mem=%.0fMB",
-                           g_replaced, w, h, sampleBuffer && fmtUse == CMSampleBufferGetFormatDescription(sampleBuffer),
-                           lzkj_resident_mb());
-                }
-
-                CFRelease(newSB);
-                CVBufferRelease(usbPx);
-                return;
-            }
-
-            /* newSB 创建失败 → 落回透传（限流打日志，避免刷爆） */
-            g_repl_err++;
-            if (g_repl_err <= 5 || (g_repl_err % 30) == 0) {
-                os_log(OS_LOG_DEFAULT, "[lzkj][v30] ⚠️ CMSampleBufferCreate err=%d (err#%ld)",
-                       (int)s, g_repl_err);
-            }
-            if (newSB) CFRelease(newSB);
-        }
-
-        /* usbPx 要 release */
-        CVBufferRelease(usbPx);
-    } else if (usbPx) {
-        /* 真实相机模式：帧还是弹出来了，必须释放，否则每帧漏一个 pixel buffer */
-        CVBufferRelease(usbPx);
-    }
 
     /* 3. 透传原始 sampleBuffer */
     ++g_passthrough;
     if (g_passthrough % 100 == 0) {
-        os_log(OS_LOG_DEFAULT, "[lzkj][v22] 📤 透传 #%ld (缓冲空/错误)", g_passthrough);
+        os_log(OS_LOG_DEFAULT, "[lzkj][v32] 📤 透传 #%ld (未替换)", g_passthrough);
     }
     typedef void (*DidOutputFn)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *);
     ((DidOutputFn)state->originalDidOutputIMP)(self, _cmd, output, sampleBuffer, connection);

@@ -472,7 +472,12 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     if (lzkj_receive_is_paused()) return @"已暂停接收";
     if (!us.running) return @"未监听";
     if (!us.connected) return @"等待 PC 连接";
-    if (ds.decoded > 0) return @"USB 画面已连接";
+    if (ds.decoded > 0) {
+        long rep = 0;
+        lzkj_replacement_stats(&rep, NULL, NULL);
+        if (rep > 0) return @"USB 画面已连接";
+        return @"解码正常 · 未替换相机帧";
+    }
     if (ds.errors > 0) return @"解码失败";
     return @"已连接 · 等首帧";
 }
@@ -487,7 +492,12 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     if (lzkj_receive_is_paused())    return [UIColor colorWithRed:1.00 green:0.78 blue:0.25 alpha:1.0];
     if (!us.running)                 return [UIColor colorWithRed:0.60 green:0.60 blue:0.62 alpha:1.0];
     if (!us.connected)               return [UIColor colorWithRed:1.00 green:0.78 blue:0.25 alpha:1.0];
-    if (ds.decoded > 0)              return [UIColor colorWithRed:0.16 green:0.76 blue:0.38 alpha:1.0];
+    if (ds.decoded > 0) {
+        long rep = 0;
+        lzkj_replacement_stats(&rep, NULL, NULL);
+        if (rep > 0) return [UIColor colorWithRed:0.16 green:0.76 blue:0.38 alpha:1.0];
+        return [UIColor colorWithRed:1.00 green:0.78 blue:0.25 alpha:1.0];
+    }
     if (ds.errors > 0)               return [UIColor colorWithRed:1.00 green:0.35 blue:0.32 alpha:1.0];
     return [UIColor colorWithRed:1.00 green:0.78 blue:0.25 alpha:1.0];
 }
