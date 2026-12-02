@@ -13,9 +13,20 @@
 #include <sys/time.h>
 
 static volatile int  g_running  = 0;
+static volatile int  g_connected = 0;
 static pthread_t     g_thread  = NULL;
 static hjud_frame_cb_t g_cb    = NULL;
 static void         *g_userdata = NULL;
+
+/* 面板统计（跨线程读写，全部走原子） */
+static long     g_video_frames = 0;
+static long     g_video_bytes  = 0;
+static uint64_t g_last_us      = 0;
+
+/* 监听/连接 fd —— usb_direct_stop() 靠 shutdown 立刻唤醒 select，
+ * 否则面板上关开关会把主线程 join 挂住最多 2 秒（卡 UI）。 */
+static volatile int g_srv_fd = -1;
+static volatile int g_cli_fd = -1;
 
 static uint64_t now_us(void) {
     struct timeval tv;
@@ -50,10 +61,15 @@ static void reply_pong(int cli, uint32_t generation) {
 static void *reader_thread(void *arg) {
     // 1) 创建 server socket
     int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) { os_log(OS_LOG_DEFAULT, "[lzkj] socket() failed: %{public}s", strerror(errno)); return NULL; }
+    if (srv < 0) {
+        os_log(OS_LOG_DEFAULT, "[lzkj] socket() failed: %{public}s", strerror(errno));
+        g_running = 0;
+        return NULL;
+    }
 
     int yes = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    g_srv_fd = srv;
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -64,11 +80,13 @@ static void *reader_thread(void *arg) {
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         os_log(OS_LOG_DEFAULT, "[lzkj] bind(:%d) failed: %{public}s", HJUD_PORT, strerror(errno));
         close(srv);
+        g_running = 0;
         return NULL;
     }
     if (listen(srv, 1) < 0) {
         os_log(OS_LOG_DEFAULT, "[lzkj] listen failed: %{public}s", strerror(errno));
         close(srv);
+        g_running = 0;
         return NULL;
     }
     os_log(OS_LOG_DEFAULT, "[lzkj] listening on 127.0.0.1:%d", HJUD_PORT);
@@ -82,6 +100,11 @@ static void *reader_thread(void *arg) {
 
         int cli = accept(srv, NULL, NULL);
         if (cli < 0) { if (g_running) perror("accept"); continue; }
+        g_cli_fd = cli;
+        g_connected = 1;
+        __atomic_store_n(&g_video_frames, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_video_bytes, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_last_us, 0, __ATOMIC_RELAXED);
         os_log(OS_LOG_DEFAULT, "[lzkj] connected!");
 
         // recv 循环 —— iOS 线程栈只有 512KB，缓冲必须放堆上。
@@ -129,6 +152,11 @@ static void *reader_thread(void *arg) {
                 } else if (frame.type == HJUD_PING) {
                     reply_pong(cli, frame.generation);
                 }
+                if (frame.type == HJUD_VIDEO && frame.payload_len > 0) {
+                    __atomic_add_fetch(&g_video_frames, 1, __ATOMIC_RELAXED);
+                    __atomic_add_fetch(&g_video_bytes, (long)frame.payload_len, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_last_us, now_us(), __ATOMIC_RELAXED);
+                }
                 if (g_cb) g_cb(&frame, g_userdata);
                 if (consumed > pending) { pending = 0; break; }
                 memmove(buf, buf + consumed, pending - consumed);
@@ -137,11 +165,14 @@ static void *reader_thread(void *arg) {
         }
         free(buf);
         close(cli);
+        g_cli_fd = -1;
+        g_connected = 0;
         /* 断开就把解码会话作废：下一次连接一定从干净会话 + 关键帧开始。
          * 以前会话跨连接复用，上一次被坏帧打坏（kVTInvalidSessionErr -12903）
          * 之后，新连接所有帧都会失败，只能重启 App 才能恢复。 */
         vtb_decoder_reset();
     }
+    g_srv_fd = -1;
     close(srv);
     return NULL;
 }
@@ -162,10 +193,25 @@ int usb_direct_start(hjud_frame_cb_t cb, void *userdata) {
 void usb_direct_stop(void) {
     if (!g_running) return;
     g_running = 0;
+    /* 先 shutdown 把阻塞在 select/recv 的线程叫醒，再 join —— 否则主线程要等最多 2 秒 */
+    if (g_cli_fd >= 0) shutdown(g_cli_fd, SHUT_RDWR);
+    if (g_srv_fd >= 0) shutdown(g_srv_fd, SHUT_RDWR);
     if (g_thread) {
         pthread_join(g_thread, NULL);
         g_thread = NULL;
     }
+    g_connected = 0;
+    g_cli_fd = -1;
+    os_log(OS_LOG_DEFAULT, "[lzkj] usb_direct stopped");
 }
 
 int usb_direct_is_running(void) { return g_running; }
+
+void usb_direct_get_stats(usb_direct_stats_t *out) {
+    if (!out) return;
+    out->running      = g_running ? 1 : 0;
+    out->connected    = g_connected ? 1 : 0;
+    out->video_frames = (uint64_t)__atomic_load_n(&g_video_frames, __ATOMIC_RELAXED);
+    out->video_bytes  = (uint64_t)__atomic_load_n(&g_video_bytes, __ATOMIC_RELAXED);
+    out->last_us      = __atomic_load_n(&g_last_us, __ATOMIC_RELAXED);
+}

@@ -37,6 +37,14 @@ static double lzkj_resident_mb(void) {
 }
 static BOOL g_hooks_installed = NO;
 
+/* 面板统计入口（供 panel_ui.m 调用） */
+__attribute__((visibility("default"), used))
+void lzkj_replacement_stats(long *replaced, long *passthrough, long *err) {
+    if (replaced)    *replaced    = __atomic_load_n(&g_replaced, __ATOMIC_RELAXED);
+    if (passthrough) *passthrough = __atomic_load_n(&g_passthrough, __ATOMIC_RELAXED);
+    if (err)         *err         = __atomic_load_n(&g_repl_err, __ATOMIC_RELAXED);
+}
+
 /* ============================================================
  * VCamHookState —— NSObject subclass（修复 v21 crash 的核心！）
  *

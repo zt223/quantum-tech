@@ -21,6 +21,20 @@ void vtb_decoder_reset(void);
 // 释放
 void vtb_decoder_free(void);
 
+// 解码统计（面板显示用）
+typedef struct {
+    uint64_t feed;      // 喂进来的 AU 数
+    uint64_t decoded;   // 成功解出的帧
+    uint64_t dropped;   // 限流/等 IDR 丢掉的
+    uint64_t errors;    // 解码失败
+    int32_t  width;
+    int32_t  height;
+    int32_t  session;   // 1=解码会话就绪
+    int32_t  inflight;  // 在飞帧
+} vtb_decoder_stats_t;
+
+void vtb_decoder_get_stats(vtb_decoder_stats_t *out);
+
 #ifdef __cplusplus
 }
 #endif

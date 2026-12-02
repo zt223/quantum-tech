@@ -19,6 +19,7 @@
 #include "usb_direct.h"
 #include "vtb_decoder.h"
 #include "vcam_buffer.h"
+#include "panel_ui.h"
 
 extern void lzkj_hook_install(void);
 
@@ -33,6 +34,20 @@ static void on_frame(const hjud_frame_t *frame, void *userdata) {
             break;
         default: break;
     }
+}
+
+/* ===== 面板开关用的服务控制 =====
+ * 面板上关掉再打开要能真正重启监听（以前只能杀掉 App 重开）。
+ * 关的时候必须连解码会话一起作废，否则下一次连接会复用被坏帧打坏的会话。
+ */
+int lzkj_usb_service_start(void) {
+    vtb_decoder_init();
+    return usb_direct_start(on_frame, NULL);
+}
+
+void lzkj_usb_service_stop(void) {
+    usb_direct_stop();
+    vtb_decoder_reset();
 }
 
 /* ===== 原版导出符号 —— LoadControl 通过 dlopen+dlsym 它们识别/初始化 VCam ===== */
@@ -67,6 +82,12 @@ void VCamLocalVideoV2LoadMarker(void) {
 
         /* 2. hook 安装 —— ObjC runtime 操作，此时一定 safe */
         lzkj_hook_install();
+
+        /* 3. 手机端面板（参照四海）—— 延后 1s，等宿主 App 的 UI 起来再挂窗口 */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            lzkj_panel_install();
+        });
 
         os_log(OS_LOG_DEFAULT, "[lzkj] ===== 初始化完毕 =====");
     });

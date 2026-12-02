@@ -61,3 +61,10 @@ CVImageBufferRef vcam_buffer_pop_latest(uint64_t *pts_us) {
     pthread_mutex_unlock(&g_lock);
     return ref;
 }
+
+int vcam_buffer_count(void) {
+    pthread_mutex_lock(&g_lock);
+    int c = g_count;
+    pthread_mutex_unlock(&g_lock);
+    return c;
+}

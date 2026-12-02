@@ -288,3 +288,16 @@ void vtb_decoder_free(void) {
     destroy_session();
     vcam_buffer_free();
 }
+
+void vtb_decoder_get_stats(vtb_decoder_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->feed     = (uint64_t)__atomic_load_n(&g_feed, __ATOMIC_RELAXED);
+    out->decoded  = (uint64_t)__atomic_load_n(&g_decoded_frames, __ATOMIC_RELAXED);
+    out->dropped  = (uint64_t)__atomic_load_n(&g_drop, __ATOMIC_RELAXED);
+    out->errors   = (uint64_t)__atomic_load_n(&g_err, __ATOMIC_RELAXED);
+    out->width    = g_width;
+    out->height   = g_height;
+    out->session  = (g_session != NULL) ? 1 : 0;
+    out->inflight = atomic_load(&g_inflight);
+}
