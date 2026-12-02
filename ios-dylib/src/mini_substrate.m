@@ -38,8 +38,15 @@ static void hook_class_tree(Class cls, SEL sel, IMP newImp, IMP *oldStored) {
 
     for (int i = 0; i < classCount; i++) {
         Class sub = allClasses[i];
-        if (sub != cls && [sub isSubclassOfClass:cls]) {
-            hook_class_tree(sub, sel, newImp, NULL); /* 子类的 old 不用存 */
+        /* 遍历父类链判断是不是子类 */
+        Class cur = sub;
+        BOOL isSub = NO;
+        while (cur) {
+            if (cur == cls) { isSub = (sub != cls); break; }
+            cur = class_getSuperclass(cur);
+        }
+        if (isSub) {
+            hook_class_tree(sub, sel, newImp, NULL);
         }
     }
 
