@@ -1,12 +1,13 @@
 /*
- * rtc_hook.m —— v15.1 诊断增强版（先诊断后动手！）
+ * rtc_hook.m —— v16 极简四海版！
  *
- * 目标：在不替换任何 ObjC 方法的前提下，
- *       100% 搞清楚抖音的 AVCaptureSession 长什么样
- *       100% 搞清楚 delegate 类有没有实现 didOutput
- *       100% 搞清楚 hook 为什么没被调起
+ * v15.1 诊断已确认：
+ *   ✅ IESMMCaptureKit 有 captureOutput:didOutputSampleBuffer:fromConnection:
+ *   ✅ setSampleBufferDelegate:queue: 被调，delegate = IESMMCaptureKit
+ *   ❌ AVCaptureSessionDidStartRunning 通知没发（race condition）
  *
- * 所有 hook 逻辑暂时禁用！只做观测 + 诊断。
+ * 所以 v16 直接在 setSampleBufferDelegate:queue: 里 hook delegate 类！
+ * 极简、直接、1:1 照搬四海的 class_replaceMethod + 别名 selector 保存原始 IMP
  */
 
 #import <Foundation/Foundation.h>
@@ -17,298 +18,199 @@
 #include <os/log.h>
 #include "vcam_buffer.h"
 
-/* ============================================================
- * 工具：打印一个类的所有方法
- * ============================================================ */
-static void print_class_methods(Class cls, const char *label) {
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] 📋 %{public}s 类 %{public}s 的实例方法列表:",
-           label, class_getName(cls));
+static long g_replaced = 0;
+static long g_passthrough = 0;
 
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(cls, &count);
-    if (methods) {
-        for (unsigned int i = 0; i < count; i++) {
-            SEL sel = method_getName(methods[i]);
-            const char *name = sel_getName(sel);
-            const char *types = method_getTypeEncoding(methods[i]);
-
-            /* 只打印方法名，太长的 types 截断 */
-            char types_short[64] = {0};
-            if (types) {
-                strncpy(types_short, types, sizeof(types_short)-1);
-            }
-
-            os_log(OS_LOG_DEFAULT, "[lzkj][diag]   [%d] -%{public}s types=%{public}s",
-                   i, name, types_short);
-        }
-        free(methods);
-    } else {
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]   （无实例方法或没实现）");
-    }
-}
+/* 全局字典：delegate class → 原始 didOutput IMP */
+static NSMutableDictionary *g_origMap = nil;
 
 /* ============================================================
- * 工具：检查一个类是否实现了某个方法（含父类链）
+ * 我们的 didOutput 实现
  * ============================================================ */
-static BOOL class_has_method(Class cls, SEL sel) {
-    Method m = class_getInstanceMethod(cls, sel);
-    return m != NULL;
-}
+static void lzkj_didOutput(id self, SEL _cmd,
+                           AVCaptureOutput *output,
+                           CMSampleBufferRef sampleBuffer,
+                           AVCaptureConnection *connection) {
 
-/* ============================================================
- * 打印 AVFoundation 相关 session 的完整状态
- * ============================================================ */
-static void diagnose_session(AVCaptureSession *session, const char *when) {
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] ================================================");
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] 🔍 诊断 AVCaptureSession (%{public}s) session=%p", when, session);
+    Class cls = object_getClass(self);
+    NSString *key = NSStringFromClass(cls);
+    NSValue *val = g_origMap[key];
+    IMP origIMP = val ? (IMP)[val pointerValue] : NULL;
 
-    if (!session || ![session isKindOfClass:[AVCaptureSession class]]) {
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]   session 无效或不是 AVCaptureSession");
+    if (!origIMP) {
+        os_log(OS_LOG_DEFAULT, "[lzkj][v16] ⚠️ 没找到 %{public}s 的原始 IMP", key.UTF8String ?: "?");
         return;
     }
 
-    /* 1. 扫 outputs */
-    NSArray *outputs = session.outputs;
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag]   outputs.count = %lu", (unsigned long)outputs.count);
+    CVPixelBufferRef usbPx = (CVPixelBufferRef)vcam_buffer_pop_latest(NULL);
 
-    for (int i = 0; i < (int)outputs.count; i++) {
-        AVCaptureOutput *output = outputs[i];
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]   --- output[%d] ---", i);
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]     class = %{public}s", class_getName([output class]));
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]     instance = %p", output);
+    if (usbPx) {
+        CMVideoFormatDescriptionRef fmt = NULL;
+        CMSampleBufferRef newSB = NULL;
 
-        /* connections（简化诊断，避免 iOS SDK API 兼容问题） */
-        NSArray *conns = output.connections;
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]     connections.count = %lu", (unsigned long)conns.count);
+        if (CMVideoFormatDescriptionCreateForImageBuffer(
+                kCFAllocatorDefault, usbPx, &fmt) == noErr && fmt) {
 
-        /* 如果是 VideoDataOutput，重点打印 delegate */
-        if ([output isKindOfClass:[AVCaptureVideoDataOutput class]]) {
-            AVCaptureVideoDataOutput *vdo = (AVCaptureVideoDataOutput *)output;
-            id delegate = vdo.sampleBufferDelegate;
+            CMSampleTimingInfo timing = {
+                .duration = CMTimeMake(1, 30),
+                .presentationTimeStamp =
+                    sampleBuffer ? CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                                 : CMClockGetTime(CMClockGetHostTimeClock()),
+                .decodeTimeStamp = kCMTimeInvalid,
+            };
 
-            os_log(OS_LOG_DEFAULT, "[lzkj][diag]     ★★★ AVCaptureVideoDataOutput ★★★");
-            os_log(OS_LOG_DEFAULT, "[lzkj][diag]     alwaysDiscardsLateVideoFrames = %d",
-                   vdo.alwaysDiscardsLateVideoFrames);
-            os_log(OS_LOG_DEFAULT, "[lzkj][diag]     videoSettings = %@", vdo.videoSettings);
+            if (CMSampleBufferCreateForImageBuffer(
+                    kCFAllocatorDefault, usbPx, true, NULL, NULL, fmt, &timing, &newSB) == noErr
+                && newSB) {
 
-            os_log(OS_LOG_DEFAULT, "[lzkj][diag]     sampleBufferDelegate = %p", delegate);
-            if (delegate) {
-                Class delClass = object_getClass(delegate);
-                os_log(OS_LOG_DEFAULT, "[lzkj][diag]     delegate.class = %{public}s @ %p",
-                       class_getName(delClass), delegate);
+                ((void (*)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *))
+                 origIMP)(self, _cmd, output, newSB, connection);
 
-                /* ★ 关键诊断1：delegate 类有没有实现 didOutput？ */
-                SEL didOutputSel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
-                BOOL hasDidOutput = class_has_method(delClass, didOutputSel);
-                os_log(OS_LOG_DEFAULT, "[lzkj][diag]     ✅ delegate 类实现 captureOutput:didOutputSampleBuffer:fromConnection: ? %d",
-                       hasDidOutput);
+                CFRelease(newSB);
+                CVBufferRelease(usbPx);
+                CFRelease(fmt);
 
-                /* ★ 关键诊断2：delegate 类的 superclass 链 */
-                Class cur = delClass;
-                os_log(OS_LOG_DEFAULT, "[lzkj][diag]     继承链:");
-                int depth = 0;
-                while (cur && depth < 10) {
-                    BOOL hasSel = class_has_method(cur, didOutputSel);
-                    os_log(OS_LOG_DEFAULT, "[lzkj][diag]       [%d] %{public}s (有didOutput=%d)",
-                           depth, class_getName(cur), hasSel);
-                    cur = class_getSuperclass(cur);
-                    depth++;
+                g_replaced++;
+                if ((g_replaced & 0x3F) == 1) {
+                    os_log(OS_LOG_DEFAULT, "[lzkj][v16] ✅ 已注入 USB 帧 x%ld", g_replaced);
                 }
-
-                /* ★ 关键诊断3：delegate 类的方法列表（全打） */
-                print_class_methods(delClass, "delegate");
-
-                /* ★ 关键诊断4：遵循了哪些协议 */
-                unsigned int protoCount = 0;
-                Protocol * __unsafe_unretained *protos = class_copyProtocolList(delClass, &protoCount);
-                os_log(OS_LOG_DEFAULT, "[lzkj][diag]     遵循的协议 (%u):", protoCount);
-                for (unsigned int pi = 0; pi < protoCount; pi++) {
-                    os_log(OS_LOG_DEFAULT, "[lzkj][diag]       - %{public}s", protocol_getName(protos[pi]));
-                }
-                if (protos) free(protos);
-
-            } else {
-                os_log(OS_LOG_DEFAULT, "[lzkj][diag]     ⚠️ delegate 是 nil！！！");
+                return;
             }
-
-            /* videoSettings 详情 */
-            NSDictionary *vs = vdo.videoSettings;
-            if (vs) {
-                os_log(OS_LOG_DEFAULT, "[lzkj][diag]     videoSettings: %@", vs);
-            } else {
-                os_log(OS_LOG_DEFAULT, "[lzkj][diag]     videoSettings = nil");
-            }
+            CFRelease(fmt);
         }
+        CVBufferRelease(usbPx);
     }
 
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] ================================================");
+    /* 透传 */
+    g_passthrough++;
+    if ((g_passthrough & 0x3F) == 1) {
+        os_log(OS_LOG_DEFAULT, "[lzkj][v16] didOutput 透传 x%ld (缓冲空)", g_passthrough);
+    }
+
+    ((void (*)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *))
+     origIMP)(self, _cmd, output, sampleBuffer, connection);
 }
 
 /* ============================================================
- * 扫描 App 里所有 AVCaptureSession 实例
- * （用 KVC + allLoadedFrameworks 的类方法找）
+ * 核心 hook：替换 delegate 类的 didOutput
  * ============================================================ */
-static void scan_all_sessions(void) {
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] ===== 扫描所有 AVCaptureSession =====");
+static void hook_delegate_class(id delegate) {
+    if (!delegate) return;
 
-    Class sessionClass = NSClassFromString(@"AVCaptureSession");
-    if (!sessionClass) {
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag] ⚠️ AVCaptureSession 类找不到！");
+    Class cls = object_getClass(delegate);
+    SEL didOutputSel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
+    Method m = class_getInstanceMethod(cls, didOutputSel);
+
+    if (!m) {
+        os_log(OS_LOG_DEFAULT, "[lzkj][v16] ⚠️ %{public}s 没实现 didOutput，跳过", class_getName(cls));
         return;
     }
 
-    /* 暴力扫：遍历 UIWindow → viewController → 找 session 属性 */
-    @try {
-        /* 用 NSNotificationCenter.allObjects 找 */
-        NSArray *allObs = [[NSNotificationCenter defaultCenter] valueForKey:@"observers"];
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]   NotificationCenter observers 数: %lu",
-               (unsigned long)allObs.count);
-
-        /* 扫进程里所有 AVCaptureSession 子类实例（用 KVC 私有 API） */
-        /* iOS 不允许扫所有实例，但我们可以监听通知等 session 自己冒出来 */
-    } @catch (NSException *e) {
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag] KVC 扫描异常: %{public}s", e.reason.UTF8String ?: "?");
+    /* 防重复 */
+    NSString *key = NSStringFromClass(cls);
+    if (g_origMap[key]) {
+        os_log(OS_LOG_DEFAULT, "[lzkj][v16] %{public}s 已经 hook 过了，跳过", class_getName(cls));
+        return;
     }
+
+    IMP origIMP = method_getImplementation(m);
+    const char *types = method_getTypeEncoding(m);
+
+    os_log(OS_LOG_DEFAULT, "[lzkj][v16] 🎯 准备 hook %{public}s.didOutput  orig IMP=%p",
+           class_getName(cls), origIMP);
+
+    /* 1. 注册别名 selector（像四海那样） */
+    SEL aliasSel = sel_registerName("vcam_original_captureOutput:didOutputSampleBuffer:fromConnection:");
+    class_addMethod(cls, aliasSel, origIMP, types);
+
+    /* 2. 替换！class_replaceMethod */
+    IMP oldIMP = class_replaceMethod(cls, didOutputSel, (IMP)lzkj_didOutput, types);
+
+    os_log(OS_LOG_DEFAULT, "[lzkj][v16] 🔧 class_replaceMethod 返回 oldIMP=%p 和 origIMP=%p 匹配=%d",
+           oldIMP, origIMP, oldIMP == origIMP);
+
+    /* 3. 存到字典 */
+    if (!g_origMap) g_origMap = [NSMutableDictionary new];
+    g_origMap[key] = [NSValue valueWithPointer:origIMP];
+
+    os_log(OS_LOG_DEFAULT, "[lzkj][v16] ✅ %{public}s hook 完毕！等待 didOutput 回调...",
+           class_getName(cls));
 }
 
 /* ============================================================
- * 通知回调
- * ============================================================ */
-static void onSessionNotification(NSNotification *note) {
-    NSString *name = note.name;
-    AVCaptureSession *session = (AVCaptureSession *)note.object;
-
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] 📣 收到通知: %{public}s session=%p",
-           name.UTF8String ?: "?", session);
-
-    /* 只扫和 AVCapture 相关的通知 */
-    if ([name hasPrefix:@"_AVCaptureSession"] || [name hasPrefix:@"AVCaptureSession"]) {
-        diagnose_session(session, name.UTF8String ?: "?");
-    }
-}
-
-/* ============================================================
- * 监听 setSampleBufferDelegate:queue: 的调用
- * （只打印、不替换 delegate 对象！）
+ * hook setSampleBufferDelegate:queue:
+ * v15.1 诊断已确认：抖音确实调了这个方法，delegate = IESMMCaptureKit
+ * 所以我们在这里直接 hook delegate 类！
  * ============================================================ */
 static IMP g_orig_setDelegateQ = NULL;
 
-static void diag_setDelegateQ(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] 🎯 setSampleBufferDelegate:queue: 被调用！");
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag]   self (AVCaptureVideoDataOutput) = %p", self);
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag]   delegate = %p", delegate);
+static void lzkj_setDelegateQ(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
+    os_log(OS_LOG_DEFAULT, "[lzkj][v16] 🎯 setSampleBufferDelegate:queue: delegate=%{public}s",
+           delegate ? class_getName([delegate class]) : "nil");
 
-    if (delegate) {
-        Class delClass = object_getClass(delegate);
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]   delegate.class = %{public}s", class_getName(delClass));
-
-        /* 立刻诊断！ */
-        SEL didOutputSel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
-        BOOL hasDidOutput = class_has_method(delClass, didOutputSel);
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]   ✅ %{public}s 有 didOutput 方法？ %d",
-               class_getName(delClass), hasDidOutput);
-
-        print_class_methods(delClass, "delegate(从setSample)");
-    } else {
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]   ⚠️ delegate 参数是 nil！");
-    }
-
-    /* 调原始方法 */
+    /* 先调原始方法让 delegate 正常设置 */
     if (g_orig_setDelegateQ) {
         ((void (*)(id, SEL, id, dispatch_queue_t))g_orig_setDelegateQ)(
             self, _cmd, delegate, queue);
+    }
+
+    /* 立刻 hook 这个 delegate 的类！ */
+    if (delegate) {
+        hook_delegate_class(delegate);
     }
 }
 
 /* ============================================================
  * 安装
  * ============================================================ */
+
 void lzkj_hook_install(void) {
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] ===== v15.1 诊断版启动 =====");
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] 目标：不 hook，只观测！搞清楚抖音的 AV 结构");
+    os_log(OS_LOG_DEFAULT, "[lzkj][v16] ===== 极简四海版开始安装 =====");
 
-    /* 1. 监听所有 AVCaptureSession 通知 */
-    NSArray *avSessionNotifications = @[
-        @"_AVCaptureSessionDidStartRunningNotification",
-        @"AVCaptureSessionDidStartRunningNotification",
-        @"_AVCaptureSessionDidStopRunningNotification",
-        @"AVCaptureSessionDidStopRunningNotification",
-        @"_AVCaptureSessionWasInterruptedNotification",
-        @"AVCaptureSessionWasInterruptedNotification",
-        @"_AVCaptureSessionRuntimeErrorNotification",
-        @"AVCaptureSessionRuntimeErrorNotification",
-    ];
-
-    for (NSString *notif in avSessionNotifications) {
-        [[NSNotificationCenter defaultCenter]
-            addObserverForName:notif
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *note) {
-                        onSessionNotification(note);
-                    }];
-    }
-
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] ✅ 已监听 %lu 个 AVCaptureSession 通知",
-           (unsigned long)avSessionNotifications.count);
-
-    /* 2. hook setSampleBufferDelegate:queue: —— 只打印，不替换 delegate！ */
+    /* 1. hook setSampleBufferDelegate:queue: */
     Class vdo = NSClassFromString(@"AVCaptureVideoDataOutput");
     if (vdo) {
         SEL sel = @selector(setSampleBufferDelegate:queue:);
         Method m = class_getInstanceMethod(vdo, sel);
         if (m) {
-            g_orig_setDelegateQ = method_setImplementation(m, (IMP)diag_setDelegateQ);
-            os_log(OS_LOG_DEFAULT, "[lzkj][diag] ✅ hook setSampleBufferDelegate:queue: → 只诊断");
-        } else {
-            os_log(OS_LOG_DEFAULT, "[lzkj][diag] ⚠️ 找不到 setSampleBufferDelegate:queue:");
+            g_orig_setDelegateQ = method_setImplementation(m, (IMP)lzkj_setDelegateQ);
+            os_log(OS_LOG_DEFAULT, "[lzkj][v16] ✅ hook setSampleBufferDelegate:queue: → orig=%p", g_orig_setDelegateQ);
         }
-    } else {
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag] ⚠️ 找不到 AVCaptureVideoDataOutput");
     }
 
-    /* 3. 诊断 IESMMCaptureKit 类（如果存在） */
-    Class iesmm = NSClassFromString(@"IESMMCaptureKit");
-    if (iesmm) {
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag] ✅ 找到 IESMMCaptureKit 类！");
-        print_class_methods(iesmm, "IESMMCaptureKit");
+    /* 2. 初始化字典 */
+    g_origMap = [NSMutableDictionary new];
 
-        SEL didOutputSel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
-        BOOL hasDidOutput = class_has_method(iesmm, didOutputSel);
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag]   IESMMCaptureKit 有 didOutput？ %d", hasDidOutput);
-    } else {
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag] ⚠️ IESMMCaptureKit 类不存在（可能还没加载）");
-    }
-
-    /* 4. 延迟 3 秒再扫一次（等抖音加载完所有类） */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+    /* 3. 延迟 5 秒后，主动扫描 IESMMCaptureKit 类并 hook（双保险）*/
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag] ===== 延迟 3s 后再扫 IESMM =====");
-        Class iesmm2 = NSClassFromString(@"IESMMCaptureKit");
-        if (iesmm2) {
-            print_class_methods(iesmm2, "IESMMCaptureKit(延迟)");
-
+        Class iesmm = NSClassFromString(@"IESMMCaptureKit");
+        if (iesmm) {
+            os_log(OS_LOG_DEFAULT, "[lzkj][v16] 🔔 延迟5s后主动 hook IESMMCaptureKit 类");
+            /* 直接 hook 类，不需要实例 */
             SEL didOutputSel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
-            BOOL hasDidOutput = class_has_method(iesmm2, didOutputSel);
-            os_log(OS_LOG_DEFAULT, "[lzkj][diag]   IESMMCaptureKit(延迟) 有 didOutput？ %d", hasDidOutput);
-        } else {
-            os_log(OS_LOG_DEFAULT, "[lzkj][diag]   ⚠️ 延迟后还是找不到 IESMMCaptureKit");
-        }
-
-        /* 扫所有含 Capture 关键字的类 */
-        os_log(OS_LOG_DEFAULT, "[lzkj][diag] ===== 扫描所有 *Capture* 类 =====");
-        int classCount = objc_getClassList(NULL, 0);
-        Class *allClasses = (Class *)malloc(sizeof(Class) * classCount);
-        classCount = objc_getClassList(allClasses, classCount);
-        for (int i = 0; i < classCount; i++) {
-            const char *name = class_getName(allClasses[i]);
-            if (name && (strstr(name, "Capture") || strstr(name, "CaptureKit"))) {
-                os_log(OS_LOG_DEFAULT, "[lzkj][diag]   类: %{public}s", name);
+            Method m = class_getInstanceMethod(iesmm, didOutputSel);
+            if (m) {
+                NSString *key = @"IESMMCaptureKit";
+                if (!g_origMap[key]) {
+                    IMP origIMP = method_getImplementation(m);
+                    const char *types = method_getTypeEncoding(m);
+                    SEL aliasSel = sel_registerName("vcam_original_captureOutput:didOutputSampleBuffer:fromConnection:");
+                    class_addMethod(iesmm, aliasSel, origIMP, types);
+                    IMP oldIMP = class_replaceMethod(iesmm, didOutputSel, (IMP)lzkj_didOutput, types);
+                    g_origMap[key] = [NSValue valueWithPointer:origIMP];
+                    os_log(OS_LOG_DEFAULT, "[lzkj][v16] 🔧 主动 hook 完成！orig=%p old返回=%p 匹配=%d",
+                           origIMP, oldIMP, oldIMP == origIMP);
+                } else {
+                    os_log(OS_LOG_DEFAULT, "[lzkj][v16] 已经 hook 过了");
+                }
+            } else {
+                os_log(OS_LOG_DEFAULT, "[lzkj][v16] ⚠️ 类里还是没 didOutput 方法");
             }
+        } else {
+            os_log(OS_LOG_DEFAULT, "[lzkj][v16] ⚠️ 延迟5s后还是找不到 IESMMCaptureKit");
         }
-        free(allClasses);
     });
 
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] ===== v15.1 诊断安装完毕！等待抖音启动采集 =====");
-    os_log(OS_LOG_DEFAULT, "[lzkj][diag] ===== 注意：当前版本不替换任何方法，只观测 =====");
+    os_log(OS_LOG_DEFAULT, "[lzkj][v16] ===== 安装完毕！等待 setSampleBufferDelegate:queue: 或延迟扫描 =====");
 }
