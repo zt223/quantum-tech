@@ -21,12 +21,14 @@
 
 #include <os/log.h>
 #include <mach/mach.h>
+#include <string.h>
 #include "vcam_buffer.h"
 #include "substrate.h"
 
 static long g_replaced = 0;
 static long g_passthrough = 0;
 static long g_repl_err = 0;
+static long g_blit_err = 0;
 
 /* 进程常驻内存（MB）——用来观察内存曲线，定位 Jetsam */
 static double lzkj_resident_mb(void) {
@@ -122,6 +124,76 @@ static void lzkj_inherit_camera_attachments(CMSampleBufferRef src, CMSampleBuffe
     /* 3) 立即显示，别让下游按相机时间戳排队导致延迟堆积 */
     CMSetAttachment(dst, kCMSampleAttachmentKey_DisplayImmediately,
                     kCFBooleanTrue, kCMAttachmentMode_ShouldPropagate);
+}
+
+/* ============================================================
+ * 把 USB 帧的像素「写进相机自己的 pixel buffer」
+ * ------------------------------------------------------------
+ * 参考四海原版的做法：原版 dylib 里 CMSampleBufferCreate / CreateReady /
+ * CreateReadyWithImageBuffer / CreateCopyWithNewTiming 的调用点都是 0
+ * —— 它从不伪造 CMSampleBuffer，只替换像素内容。
+ *
+ * 这样附件、格式描述、时间戳全部是相机原生的，veSDK 不会有任何
+ * "外来帧"的差异，也就不会出现 CFRelease(NULL) 之类的崩溃。
+ * ============================================================ */
+static int lzkj_fmt_compatible(OSType a, OSType b) {
+    if (a == b) return 1;
+    /* 420v / 420f 都是 NV12 双平面，布局一致，只是取值范围不同；
+     * 相互写入完全可行（画面差异仅在 range），不需要退化成造帧。 */
+    int av = (a == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+              a == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+    int bv = (b == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+              b == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+    return av && bv;
+}
+
+static int lzkj_blit_pixels(CVPixelBufferRef src, CVPixelBufferRef dst) {
+    if (!src || !dst) return -1;
+    if (!lzkj_fmt_compatible(CVPixelBufferGetPixelFormatType(src),
+                             CVPixelBufferGetPixelFormatType(dst))) return -2;
+
+    size_t sw = CVPixelBufferGetWidth(src),  sh = CVPixelBufferGetHeight(src);
+    size_t dw = CVPixelBufferGetWidth(dst),  dh = CVPixelBufferGetHeight(dst);
+    if (sw != dw || sh != dh) return -3;
+
+    CVReturn r1 = CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    if (r1 != kCVReturnSuccess) return -4;
+    CVReturn r2 = CVPixelBufferLockBaseAddress(dst, 0);
+    if (r2 != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+        return -5;
+    }
+
+    if (CVPixelBufferIsPlanar(src)) {
+        size_t np = CVPixelBufferGetPlaneCount(src);
+        for (size_t p = 0; p < np; ++p) {
+            const uint8_t *sp = CVPixelBufferGetBaseAddressOfPlane(src, p);
+            uint8_t *dp       = CVPixelBufferGetBaseAddressOfPlane(dst, p);
+            size_t srow = CVPixelBufferGetBytesPerRowOfPlane(src, p);
+            size_t drow = CVPixelBufferGetBytesPerRowOfPlane(dst, p);
+            size_t ph   = CVPixelBufferGetHeightOfPlane(src, p);
+            if (!sp || !dp) continue;
+            size_t n = srow < drow ? srow : drow;   /* 行宽取小，避免写越界 */
+            for (size_t y = 0; y < ph; ++y) {
+                memcpy(dp + y * drow, sp + y * srow, n);
+            }
+        }
+    } else {
+        const uint8_t *sp = CVPixelBufferGetBaseAddress(src);
+        uint8_t *dp       = CVPixelBufferGetBaseAddress(dst);
+        size_t srow = CVPixelBufferGetBytesPerRow(src);
+        size_t drow = CVPixelBufferGetBytesPerRow(dst);
+        if (sp && dp) {
+            size_t n = srow < drow ? srow : drow;
+            for (size_t y = 0; y < sh; ++y) {
+                memcpy(dp + y * drow, sp + y * srow, n);
+            }
+        }
+    }
+
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+    CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    return 0;
 }
 
 /* ============================================================
@@ -269,6 +341,43 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
 
     /* 2. 查 USB 缓冲 */
     CVPixelBufferRef usbPx = (CVPixelBufferRef)vcam_buffer_pop_latest(NULL);
+
+    /* 3. 首选路径（对齐四海原版）：把像素写进相机自己的 pixel buffer，
+     *    然后用「原始 sampleBuffer」投递 —— 附件/格式/时间戳全原生，
+     *    下游拿到的就是一帧正常相机帧，不存在任何外来对象。 */
+    if (usbPx && state->replacementEnabled && !g_force_passthrough && sampleBuffer) {
+        CVImageBufferRef camPx = CMSampleBufferGetImageBuffer(sampleBuffer);
+        int rc = lzkj_blit_pixels(usbPx, (CVPixelBufferRef)camPx);
+
+        if (rc == 0) {
+            typedef void (*DidOutputFn)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *);
+            ((DidOutputFn)state->originalDidOutputIMP)(self, _cmd, output, sampleBuffer, connection);
+
+            ++g_replaced;
+            if (g_replaced == 1 || (g_replaced % 100) == 0) {
+                os_log(OS_LOG_DEFAULT, "[lzkj][v31] ✅ 写入相机帧 #%ld %zux%zu mem=%.0fMB",
+                       g_replaced,
+                       camPx ? CVPixelBufferGetWidth((CVPixelBufferRef)camPx) : 0,
+                       camPx ? CVPixelBufferGetHeight((CVPixelBufferRef)camPx) : 0,
+                       lzkj_resident_mb());
+            }
+            CVBufferRelease(usbPx);
+            return;
+        }
+
+        ++g_blit_err;
+        if (g_blit_err <= 3 || (g_blit_err % 60) == 0) {
+            os_log(OS_LOG_DEFAULT,
+                   "[lzkj][v31] ⚠️ 写入相机帧失败 rc=%d USB=%zux%zu pf=%u 相机=%zux%zu pf=%u → 回退造帧(#%ld)",
+                   rc,
+                   CVPixelBufferGetWidth(usbPx), CVPixelBufferGetHeight(usbPx),
+                   (unsigned)CVPixelBufferGetPixelFormatType(usbPx),
+                   camPx ? CVPixelBufferGetWidth((CVPixelBufferRef)camPx) : 0,
+                   camPx ? CVPixelBufferGetHeight((CVPixelBufferRef)camPx) : 0,
+                   camPx ? (unsigned)CVPixelBufferGetPixelFormatType((CVPixelBufferRef)camPx) : 0,
+                   g_blit_err);
+        }
+    }
 
     if (usbPx && state->replacementEnabled && !g_force_passthrough) {
         /* v28：缓存格式描述。以前每帧都 CMVideoFormatDescriptionCreateForImageBuffer，
