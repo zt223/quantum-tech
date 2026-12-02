@@ -44,7 +44,7 @@ extern void lzkj_set_force_passthrough(int on);
 extern int  lzkj_get_force_passthrough(void);
 
 #define BALL_D    46.0
-#define PANEL_H  496.0
+#define PANEL_H  514.0
 #define PAD       14.0
 #define MARGIN    10.0
 
@@ -303,7 +303,7 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     [_panel addSubview:_audioBtn];
 
     /* 统计块 */
-    _stats = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 332, inner, 100)];
+    _stats = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 332, inner, 118)];
     _stats.numberOfLines = 0;
     _stats.backgroundColor = clr(0.965, 1.0);
     _stats.layer.cornerRadius = 10.0;
@@ -314,7 +314,7 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     [_panel addSubview:_stats];
 
     _closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    _closeBtn.frame = CGRectMake(PAD, 442, inner, 40);
+    _closeBtn.frame = CGRectMake(PAD, 460, inner, 40);
     [_closeBtn setTitle:@"关闭面板" forState:UIControlStateNormal];
     _closeBtn.titleLabel.font = [UIFont systemFontOfSize:14];
     _closeBtn.backgroundColor = [UIColor colorWithRed:0.94 green:0.28 blue:0.34 alpha:1.0];
@@ -554,10 +554,31 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
         audio_desc = @"真麦克风";
     } else if (as.packets == 0) {
         audio_desc = @"USB(无数据→真麦)";
+    } else if (as.frames_out == 0) {
+        /* PC 在推音频，但我们一帧都没注入进去 → hook 没命中抖音的采集路径 */
+        audio_desc = @"USB(未接入→真麦)";
     } else if (as.underrun > as.frames_out / 30) {
         audio_desc = @"USB(断续)";
     } else {
-        audio_desc = @"USB";
+        audio_desc = (as.path == LZKJ_AUDIO_PATH_AUDIOUNIT) ? @"USB·AU"
+                   : (as.path == LZKJ_AUDIO_PATH_TAP)        ? @"USB·tap"
+                   :                                           @"USB";
+    }
+
+    /* 音频通路诊断：抖音采集走得通没 */
+    NSString *path_desc;
+    if (as.au_filled > 0) {
+        path_desc = [NSString stringWithFormat:@"AU %uHz/%uch", as.au_rate, as.au_ch];
+    } else if (as.au_input > 0) {
+        path_desc = @"AU 已采到·未写入";
+    } else if (as.tap_calls > 0) {
+        path_desc = @"AVAudioEngine tap";
+    } else if (as.cap_audio_seen > 0) {
+        path_desc = @"AVCapture";
+    } else if (as.au_hooked) {
+        path_desc = @"AU 已挂·未调用";
+    } else {
+        path_desc = @"未命中";
     }
 
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
@@ -595,7 +616,8 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
         @"  接收 %llu 帧    解码 %llu 帧\n"
         @"  帧率 %.1f fps    丢 %llu\n"
         @"  错误 %llu    替换 %ld    透传 %ld\n"
-        @"  声音 %@    注入 %llu 帧    欠载 %llu\n"
+        @"  声音 %@    注入 %llu    欠载 %llu\n"
+        @"  音频通路 %@    AU %llu/采 %llu\n"
         @"  缓冲 %d 帧    内存 %.0f MB",
         res, (ds.session ? @"就绪" : @"--"),
         (unsigned long long)us.video_frames,
@@ -607,6 +629,9 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
         audio_desc,
         (unsigned long long)as.frames_out,
         (unsigned long long)as.underrun,
+        path_desc,
+        (unsigned long long)as.au_calls,
+        (unsigned long long)as.au_input,
         vcam_buffer_count(),
         panel_mem_mb()];
 }
