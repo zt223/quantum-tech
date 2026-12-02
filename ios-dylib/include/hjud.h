@@ -50,5 +50,11 @@ typedef struct {
 // 从字节流里解析一帧。成功返回 0，*consumed 写入消费的字节数
 int hjud_parse(const uint8_t *data, size_t len, hjud_frame_t *out, size_t *consumed);
 
+// 构造一帧（大端 32 字节头 + 负载），写入 out，返回总字节数。
+// out 容量必须 >= HJUD_HEADER_BYTES + payload_len。与 PC 端 Frame::encode 1:1 对齐。
+size_t hjud_build(uint8_t *out, size_t cap, hjud_type_t type, uint16_t flags,
+                  uint32_t generation, uint32_t sequence, uint64_t pts_us,
+                  const uint8_t *payload, size_t payload_len);
+
 // flags helper
 static inline int hjud_is_keyframe(uint16_t f) { return (f & 1) != 0; }
