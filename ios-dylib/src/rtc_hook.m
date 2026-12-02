@@ -437,22 +437,11 @@ void lzkj_hook_install(void) {
 }
 
 /* ============================================================
- * +load 双重保险
+ * +load 入口已统一到 vcam_bridge.m 的 LZKJLoadHookTrigger
+ * ============================================================
+ * v22 曾在此处另建同名类做"延迟 2s 双重保险"，导致与 vcam_bridge.m
+ * 的 LZKJLoadHookTrigger 重复符号 → ld 报 duplicate symbol，CI 一直失败。
+ * v25 起 vcam_bridge.m 的 +load 已直接调 VCamLocalVideoV2LoadMarker
+ * （内含 usb_direct_start + vtb_decoder_init + lzkj_hook_install），
+ * 功能完全覆盖此处的延迟保险，故删除以消除重复符号。
  * ============================================================ */
-@interface LZKJLoadHookTrigger : NSObject
-@end
-
-@implementation LZKJLoadHookTrigger
-+ (void)load {
-    os_log(OS_LOG_DEFAULT, "[lzkj][v22] ===== +load 被调用 =====");
-    if (g_hooks_installed) {
-        os_log(OS_LOG_DEFAULT, "[lzkj][v22] +load: hook 已安装，跳过");
-        return;
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        os_log(OS_LOG_DEFAULT, "[lzkj][v22] +load: 延迟 2s 后 hook");
-        installHookIfNeeded();
-    });
-}
-@end
