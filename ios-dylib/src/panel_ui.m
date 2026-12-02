@@ -28,6 +28,7 @@
 #include <os/log.h>
 #include <mach/mach.h>
 #include "panel_ui.h"
+#include "audio_inject.h"
 #include "usb_direct.h"
 #include "vtb_decoder.h"
 #include "vcam_buffer.h"
@@ -43,7 +44,7 @@ extern void lzkj_set_force_passthrough(int on);
 extern int  lzkj_get_force_passthrough(void);
 
 #define BALL_D    46.0
-#define PANEL_H  436.0
+#define PANEL_H  496.0
 #define PAD       14.0
 #define MARGIN    10.0
 
@@ -125,6 +126,7 @@ static double panel_mem_mb(void) {
     UIButton  *_reconnectBtn;
     UIButton  *_restoreBtn;
     UIButton  *_detectBtn;
+    UIButton  *_audioBtn;
     UIButton  *_closeBtn;
     UILabel   *_stats;
     CGPoint    _anchor;
@@ -295,8 +297,13 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     _detectBtn.frame = CGRectMake(PAD + hw + 8.0, 234, hw, 40);
     [_panel addSubview:_detectBtn];
 
+    /* 声音来源：USB（素材） / 真麦克风 —— 和视频的「恢复真实相机」一个思路 */
+    _audioBtn = [self makeBtn:@"声音：USB（素材）" action:@selector(onToggleAudio)];
+    _audioBtn.frame = CGRectMake(PAD, 282, inner, 40);
+    [_panel addSubview:_audioBtn];
+
     /* 统计块 */
-    _stats = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 284, inner, 92)];
+    _stats = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 332, inner, 100)];
     _stats.numberOfLines = 0;
     _stats.backgroundColor = clr(0.965, 1.0);
     _stats.layer.cornerRadius = 10.0;
@@ -307,7 +314,7 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     [_panel addSubview:_stats];
 
     _closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    _closeBtn.frame = CGRectMake(PAD, 386, inner, 40);
+    _closeBtn.frame = CGRectMake(PAD, 442, inner, 40);
     [_closeBtn setTitle:@"关闭面板" forState:UIControlStateNormal];
     _closeBtn.titleLabel.font = [UIFont systemFontOfSize:14];
     _closeBtn.backgroundColor = [UIColor colorWithRed:0.94 green:0.28 blue:0.34 alpha:1.0];
@@ -445,6 +452,7 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     vtb_decoder_get_stats(&ds);
     long rep = 0, pass = 0, rerr = 0;
     lzkj_replacement_stats(&rep, &pass, &rerr);
+
     os_log(OS_LOG_DEFAULT,
            "[lzkj][panel][检测] running=%d connected=%d recv=%llu decode=%llu fps=%.1f drop=%llu err=%llu "
            "session=%d %dx%d repl=%ld pass=%ld replerr=%ld buf=%d mem=%.0fMB paused=%d realcam=%d",
@@ -459,6 +467,31 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
                    dispatch_get_main_queue(), ^{
         self->_note.text = [NSString stringWithFormat:@"以下操作使用：DY 原有逻辑\n当前运行：%@", [self stateText]];
     });
+}
+
+/* ---------- 声音来源切换 ---------- */
+- (void)onToggleAudio {
+    int on = lzkj_audio_get_enabled() ? 0 : 1;
+    lzkj_audio_set_enabled(on);
+    [self refreshAudioTitle];
+    _note.text = on
+        ? @"声音已切到 USB（电脑素材/电脑麦克风）\n没收到音频时会自动用真麦克风"
+        : @"声音已切回真麦克风\n电脑端「声音来源」选「不推声音」时也用真麦克风";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        self->_note.text = [NSString stringWithFormat:@"以下操作使用：DY 原有逻辑\n当前运行：%@", [self stateText]];
+    });
+}
+
+- (void)refreshAudioTitle {
+    BOOL on = lzkj_audio_get_enabled() ? YES : NO;
+    [_audioBtn setTitle:(on ? @"声音：USB（素材）" : @"声音：真麦克风")
+               forState:UIControlStateNormal];
+    _audioBtn.backgroundColor = on
+        ? [UIColor colorWithRed:0.24 green:0.51 blue:0.96 alpha:1.0]
+        : [UIColor colorWithRed:0.945 green:0.945 blue:0.96 alpha:1.0];
+    [_audioBtn setTitleColor:(on ? [UIColor whiteColor] : [UIColor colorWithRed:0.45 green:0.45 blue:0.50 alpha:1.0])
+                    forState:UIControlStateNormal];
 }
 
 /* ---------- 状态 ---------- */
@@ -514,6 +547,19 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     long rep = 0, pass = 0, rerr = 0;
     lzkj_replacement_stats(&rep, &pass, &rerr);
 
+    lzkj_audio_stats_t as;
+    lzkj_audio_get_stats(&as);
+    NSString *audio_desc;
+    if (!as.enabled) {
+        audio_desc = @"真麦克风";
+    } else if (as.packets == 0) {
+        audio_desc = @"USB(无数据→真麦)";
+    } else if (as.underrun > as.frames_out / 30) {
+        audio_desc = @"USB(断续)";
+    } else {
+        audio_desc = @"USB";
+    }
+
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     double dt = now - _lastTick;
     if (dt > 0.05 && dt < 5.0) {
@@ -523,6 +569,8 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
         _lastDecoded = (double)ds.decoded;
         _lastTick = now;
     }
+
+    [self refreshAudioTitle];
 
     /* 悬浮球颜色 = 当前状态 */
     UIColor *c = [self stateColor];
@@ -547,6 +595,7 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
         @"  接收 %llu 帧    解码 %llu 帧\n"
         @"  帧率 %.1f fps    丢 %llu\n"
         @"  错误 %llu    替换 %ld    透传 %ld\n"
+        @"  声音 %@    注入 %llu 帧    欠载 %llu\n"
         @"  缓冲 %d 帧    内存 %.0f MB",
         res, (ds.session ? @"就绪" : @"--"),
         (unsigned long long)us.video_frames,
@@ -555,6 +604,9 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
         (unsigned long long)ds.dropped,
         (unsigned long long)(ds.errors + rerr),
         rep, pass,
+        audio_desc,
+        (unsigned long long)as.frames_out,
+        (unsigned long long)as.underrun,
         vcam_buffer_count(),
         panel_mem_mb()];
 }

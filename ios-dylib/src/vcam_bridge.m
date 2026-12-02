@@ -20,6 +20,7 @@
 #include "vtb_decoder.h"
 #include "vcam_buffer.h"
 #include "panel_ui.h"
+#include "audio_inject.h"
 
 extern void lzkj_hook_install(void);
 
@@ -40,6 +41,13 @@ static void on_frame(const hjud_frame_t *frame, void *userdata) {
         case HJUD_VIDEO:
             if (frame->payload_len > 0 && frame->payload_len <= HJUD_MAX_VIDEO) {
                 vtb_decoder_feed(frame->payload, frame->payload_len, frame->pts_us);
+            }
+            break;
+        case HJUD_AUDIO:
+            /* 48kHz 双声道 S16LE，10ms 一包；写进环形缓冲，由 audio_inject
+             * 在抖音的 AVAudioInputNode tap 回调里覆盖采样（关掉开关就自动回落真麦） */
+            if (frame->payload_len > 0 && frame->payload_len <= HJUD_MAX_AUDIO) {
+                lzkj_audio_push(frame->payload, frame->payload_len);
             }
             break;
         default: break;
@@ -92,6 +100,9 @@ void VCamLocalVideoV2LoadMarker(void) {
 
         /* 2. hook 安装 —— ObjC runtime 操作，此时一定 safe */
         lzkj_hook_install();
+
+        /* 2.5 音频注入 hook（AVAudioInputNode tap） */
+        lzkj_audio_init();
 
         /* 3. 手机端面板（参照四海）—— 延后 1s，等宿主 App 的 UI 起来再挂窗口 */
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
