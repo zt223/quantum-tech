@@ -113,7 +113,7 @@ static void lzkj_inherit_camera_attachments(CMSampleBufferRef src, CMSampleBuffe
     }
 
     /* 2) 显式补相机内参：veSDK 必读，缺了就是 CFRelease(NULL) */
-    CFStringRef keys[1] = { kCMSampleAttachmentKey_CameraIntrinsicMatrix };
+    CFStringRef keys[1] = { kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
         CFTypeRef v = CMGetAttachment(src, keys[i], NULL);
         if (v) CMSetAttachment(dst, keys[i], v, kCMAttachmentMode_ShouldPropagate);
