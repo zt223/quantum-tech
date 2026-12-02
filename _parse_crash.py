@@ -1,50 +1,50 @@
-import json, re
+"""完整 parse crash v24"""
+import json
 
-with open('output/crashes/Aweme-2026-12-02-110145.ips', 'r', encoding='utf-8') as f:
-    content = f.read()
+text = open(r'D:\quantum-tech\crash_v24_new.ips', 'r', encoding='utf-8').read()
+first_brace = text.index('{')
+second_brace = text.index('{', first_brace + 1)
+depth = 0
+end = -1
+started = False
+for i in range(second_brace, len(text)):
+    c = text[i]
+    if c == '{':
+        depth += 1
+        started = True
+    elif c == '}':
+        depth -= 1
+        if started and depth == 0:
+            end = i + 1
+            break
+data = json.loads(text[second_brace:end])
 
-# ips 格式：第一行是 app info，然后是一个 JSON blob（可能有换行）
-# 找第一个 { 到最后一个 }
-start = content.find('{', 1)
-end = content.rfind('}') + 1
-json_str = content[start:end]
-
-data = json.loads(json_str)
-
-print('=== Exception ===')
-print(json.dumps(data.get('exception', {}), indent=2, ensure_ascii=False))
-print()
-print('=== Termination Reason ===')
-print(json.dumps(data.get('termination', {}), indent=2, ensure_ascii=False))
-print()
-print('=== ASI ===')
-print(json.dumps(data.get('asi', {}), indent=2, ensure_ascii=False))
-print()
-print(f'=== Faulting Thread: {data.get("faultingThread")} ===')
-print()
-
+# 所有 threads 摘要
 threads = data.get('threads', [])
-print(f'总线程数: {len(threads)}')
+print(f'总 threads: {len(threads)}')
+for t in threads:
+    tid = t['id']
+    name = t.get('name', '')
+    crashed = t.get('crashed', False)
+    bt = t.get('backtrace', [])
+    print(f'\nThread #{tid} crashed={crashed} name={name} frames={len(bt)}')
+    for i, f in enumerate(bt[:10]):
+        print(f'  {i}: {f}')
+    if len(bt) > 10:
+        print(f'  ... +{len(bt)-10} more')
 
-for i, t in enumerate(threads):
-    name = t.get('name', '(unnamed)')
-    is_fault = (i == data.get('faultingThread', -1))
-    is_main = ('main' in str(name).lower())
-    if is_fault or is_main or i < 5:
-        tag = '  *** FAULTING ***' if is_fault else ('  [MAIN]' if is_main else '')
-        print(f'\n--- Thread {i}: {name}{tag} ---')
-        bt = t.get('backtrace', {})
-        frames = bt.get('content', [])
-        for j, frame in enumerate(frames[:40]):
-            img = frame.get('imageName', '?')
-            sym = frame.get('symbol', '?')
-            sym_off = frame.get('symbolOffset', '')
-            addr = frame.get('instructionAddr', '')
-            marker = '  <<< LZKJ' if 'VCam' in img or 'lzkj' in str(sym).lower() else ''
-            print(f'  {j:3d}  {img:35s}  {sym}+0x{sym_off:x}{marker}')
+print('\n\n=== ASI (abort message) ===')
+print(data.get('exception', {}).get('ASI', 'NONE')[:500])
+print()
+print('=== Exception ===')
+exc = data.get('exception', {})
+for k, v in exc.items():
+    print(f'  {k}: {v}')
 
-print('\n=== 包含 VCam 的二进制镜像 ===')
-for img in data.get('images', []):
-    name = img.get('name', '')
-    if 'VCam' in name or 'lzkj' in name.lower():
-        print(f"  {name}  base=0x{img.get('base',0):x}  size={img.get('size',0)}")
+# watchdog 的关键：哪个 thread 在等什么
+print('\n\n=== 搜 wait / lock / semaphore / dispatch ===')
+for t in threads:
+    bt = t.get('backtrace', [])
+    for f in bt:
+        if any(k in f.lower() for k in ['wait', 'lock', 'semaphore', 'dispatch', 'runtime', 'objc', 'dlopen', 'dlsym', 'pthread']):
+            print(f'  Thread #{t["id"]}: {f}')
