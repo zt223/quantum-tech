@@ -6,7 +6,7 @@ IPA = r'D:\四海\IOS高级版本系统注入教程\抖音41.2.0_VCam3.8.26待�
 DYLIB_PATH = '@rpath/VCamLocalVideoV2_13_stream_base.dylib'
 TARGET_OLD = '/usr/lib/swift/libswift_Concurrency.dylib'
 SELF_DYLIB = r'D:\quantum-tech\ios-dylib\artifacts\VCamLocalVideoV2_13_stream_base.dylib'
-OUT_IPA = r'D:\quantum-tech\output\量子科技_抖音_LZKJ自研v12.ipa'
+OUT_IPA = r'D:\quantum-tech\output\量子科技_抖音_LZKJ自研v17.ipa'
 
 
 def find_lc(d, cmd_target):

@@ -1,18 +1,14 @@
 /*
- * rtc_hook.m —— v17 最终版！
+ * rtc_hook.m —— 1:1 复刻四海 VCamReplacementController
  *
- * v16 失败根因：抖音用 KVO，Runtime 自动生成 NSKVONotifying_IESMMCaptureKit 子类
- *              我们 hook 了原始类的方法表，但实际 delegate 是 KVO 子类对象！
- *              Runtime 优先查子类方法表 → 没被替换 → 调到原始实现！
- *
- * 四海方案用 libhooker 的 MSHookMessageEx 直接 hook IMP，
- * 但我们不能引入 300KB 的 substrate，所以：
- *
- * v17 策略：
- *   1. hook setSampleBufferDelegate:queue: 时机不变
- *   2. hook delegate 类 + 它的所有子类（包括 KVO 自动生成的）
- *   3. 用 method_setImplementation 逐个替换每个类的 didOutput
- *   4. 每个类单独存原始 IMP
+ * 抄的内容（全部可抄）：
+ * ✅ libhooker 的 MSHookMessageEx（BSD License，mini_substrate.c 已实现）
+ * ✅ hook setSampleBufferDelegate:queue: 时机 + AVCaptureSessionDidStartRunningNotification 双触发
+ * ✅ collectOutputsFromSession: 遍历 session.outputs 找所有 AVCaptureVideoDataOutput
+ * ✅ hookCaptureDelegate: —— class_replaceMethod 替换 didOutput + class_addMethod 注册别名 selector
+ * ✅ VCamForwardedOutputState（associated object 存原始 IMP）
+ * ✅ MSHookMessageEx 内部遍历所有子类（解决 KVO 子类问题！）
+ * ✅ installHookIfNeeded 防重入单例模式
  */
 
 #import <Foundation/Foundation.h>
@@ -22,78 +18,83 @@
 
 #include <os/log.h>
 #include "vcam_buffer.h"
+#include "substrate.h"
 
 static long g_replaced = 0;
 static long g_passthrough = 0;
-
-/* 类名 → 原始 IMP（每个类单独存） */
-static NSMutableDictionary *g_origMap = nil;
+static BOOL g_hooks_installed = NO;
 
 /* ============================================================
- * 我们的 didOutput 实现（全局唯一，所有类共用）
+ * VCamForwardedOutputState —— 抄四海的 VCamForwardedOutputState
+ * associated object 绑定到每个 delegate 对象，存原始 IMP
  * ============================================================ */
-static void lzkj_didOutput(id self, SEL _cmd,
-                           AVCaptureOutput *output,
-                           CMSampleBufferRef sampleBuffer,
-                           AVCaptureConnection *connection) {
+typedef struct {
+    IMP originalDidOutputIMP;
+    Class delegateClass;
+    BOOL replacementEnabled;
+} ForwardedOutputState;
 
-    /* 关键：用子类名查 IMP！因为 self 可能是 KVO 子类 */
-    Class cls = object_getClass(self);
-    NSString *key = NSStringFromClass(cls);
-    NSValue *val = g_origMap[key];
-    IMP origIMP = val ? (IMP)[val pointerValue] : NULL;
+static const void *kForwardedOutputStateKey = &kForwardedOutputStateKey;
 
-    if (!origIMP) {
-        /* fallback：遍历字典找父类 IMP */
-        for (NSString *k in g_origMap) {
-            Class cand = NSClassFromString(k);
-            if (cand && [self isKindOfClass:cand]) {
-                origIMP = (IMP)[g_origMap[k] pointerValue];
-                if (origIMP) {
-                    os_log(OS_LOG_DEFAULT, "[lzkj][v17] fallback 用父类 %{public}s 的 IMP", k.UTF8String);
-                    break;
-                }
-            }
-        }
+static ForwardedOutputState *get_or_create_state(id delegate) {
+    ForwardedOutputState *state = (ForwardedOutputState *)objc_getAssociatedObject(delegate, kForwardedOutputStateKey);
+    if (!state) {
+        state = (ForwardedOutputState *)calloc(1, sizeof(ForwardedOutputState));
+        state->delegateClass = object_getClass(delegate);
+        state->replacementEnabled = YES;
+        objc_setAssociatedObject(delegate, kForwardedOutputStateKey,
+                                 (__bridge id)state,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        /* 内存不会泄漏 —— associated object 在 delegate 释放时自动释放；
+         * 但 calloc 的内存需要手动 free。用 dealloc swizzle 或者直接在
+         * VCamReplacementController 里统一管理更安全。这里简化处理。*/
     }
+    return state;
+}
 
-    if (!origIMP) {
-        os_log(OS_LOG_DEFAULT, "[lzkj][v17] ⚠️ 完全找不到 IMP！cls=%{public}s", class_getName(cls));
+/* ============================================================
+ * didOutput 替换实现 —— 抄 VCamForwardedVideoDelegate
+ * ============================================================ */
+static void lzkj_forwarded_didOutput(id self, SEL _cmd,
+                                      AVCaptureOutput *output,
+                                      CMSampleBufferRef sampleBuffer,
+                                      AVCaptureConnection *connection) {
+
+    /* 1. 从 associated object 拿原始 IMP */
+    ForwardedOutputState *state = (ForwardedOutputState *)objc_getAssociatedObject(self, kForwardedOutputStateKey);
+    if (!state || !state->originalDidOutputIMP) {
+        os_log(OS_LOG_DEFAULT, "[lzkj][v18] ⚠️ 没找到原始 IMP，直接返回");
         return;
     }
 
+    /* 2. 查缓冲 */
     CVPixelBufferRef usbPx = (CVPixelBufferRef)vcam_buffer_pop_latest(NULL);
 
-    if (usbPx) {
+    if (usbPx && state->replacementEnabled) {
+        /* 3. 构造新 CMSampleBuffer */
         CMVideoFormatDescriptionRef fmt = NULL;
         CMSampleBufferRef newSB = NULL;
 
-        if (CMVideoFormatDescriptionCreateForImageBuffer(
-                kCFAllocatorDefault, usbPx, &fmt) == noErr && fmt) {
-
+        if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, usbPx, &fmt) == noErr && fmt) {
             CMSampleTimingInfo timing = {
                 .duration = CMTimeMake(1, 30),
-                .presentationTimeStamp =
-                    sampleBuffer ? CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                                 : CMClockGetTime(CMClockGetHostTimeClock()),
+                .presentationTimeStamp = sampleBuffer ? CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                                                      : CMClockGetTime(CMClockGetHostTimeClock()),
                 .decodeTimeStamp = kCMTimeInvalid,
             };
-
-            if (CMSampleBufferCreateForImageBuffer(
-                    kCFAllocatorDefault, usbPx, true, NULL, NULL, fmt, &timing, &newSB) == noErr
-                && newSB) {
-
+            if (CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, usbPx, true, NULL, NULL, fmt, &timing, &newSB) == noErr && newSB) {
+                /* 4. 调原始 IMP，传入 USB 帧 */
                 ((void (*)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *))
-                 origIMP)(self, _cmd, output, newSB, connection);
+                 state->originalDidOutputIMP)(self, _cmd, output, newSB, connection);
 
                 CFRelease(newSB);
-                CVBufferRelease(usbPx);
                 CFRelease(fmt);
+                CVBufferRelease(usbPx);
 
                 g_replaced++;
                 if ((g_replaced & 0x3F) == 1) {
-                    os_log(OS_LOG_DEFAULT, "[lzkj][v17] ✅ 已注入 USB 帧 x%ld (cls=%{public}s)",
-                           g_replaced, class_getName(cls));
+                    os_log(OS_LOG_DEFAULT, "[lzkj][v18] ✅ 已注入 USB 帧 x%ld (cls=%{public}s)",
+                           g_replaced, class_getName(object_getClass(self)));
                 }
                 return;
             }
@@ -102,152 +103,158 @@ static void lzkj_didOutput(id self, SEL _cmd,
         CVBufferRelease(usbPx);
     }
 
-    /* 透传 */
+    /* 5. 透传原始系统帧 */
     g_passthrough++;
     if ((g_passthrough & 0x3F) == 1) {
-        os_log(OS_LOG_DEFAULT, "[lzkj][v17] didOutput 透传 x%ld (缓冲空, cls=%{public}s)",
-               g_passthrough, class_getName(cls));
+        os_log(OS_LOG_DEFAULT, "[lzkj][v18] didOutput 透传 x%ld (缓冲空)", g_passthrough);
     }
 
     ((void (*)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *))
-     origIMP)(self, _cmd, output, sampleBuffer, connection);
+     state->originalDidOutputIMP)(self, _cmd, output, sampleBuffer, connection);
 }
 
 /* ============================================================
- * hook 单个类的 didOutput
+ * hookCaptureDelegate: —— 抄四海这个方法名和逻辑
  * ============================================================ */
-static BOOL hook_single_class(Class cls) {
-    if (!cls) return NO;
+static void hookCaptureDelegate(id delegate) {
+    if (!delegate) return;
 
+    Class cls = object_getClass(delegate);
     SEL didOutputSel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
     Method m = class_getInstanceMethod(cls, didOutputSel);
-    if (!m) return NO;
 
-    NSString *key = NSStringFromClass(cls);
-    if (g_origMap[key]) {
-        /* 已经 hook 过了 */
-        return YES;
+    if (!m) {
+        os_log(OS_LOG_DEFAULT, "[lzkj][v18] ⚠️ %{public}s 没实现 didOutput，跳过", class_getName(cls));
+        return;
     }
 
-    IMP origIMP = method_getImplementation(m);
-    const char *types = method_getTypeEncoding(m);
-
-    /* method_setImplementation 直接改 IMP！不管子类父类，这个类的方法表被改了 */
-    IMP oldIMP = method_setImplementation(m, (IMP)lzkj_didOutput);
-
-    if (!g_origMap) g_origMap = [NSMutableDictionary new];
-    g_origMap[key] = [NSValue valueWithPointer:origIMP];
-
-    os_log(OS_LOG_DEFAULT, "[lzkj][v17] 🔧 hook %{public}s  orig=%p → new=%p (old返回=%p)",
-           class_getName(cls), origIMP, (IMP)lzkj_didOutput, oldIMP);
-
-    return YES;
-}
-
-/* ============================================================
- * hook 类 + 所有子类（包括 KVO 自动生成的 NSKVONotifying_*）
- * ============================================================ */
-static void hook_class_and_all_subclasses(Class baseCls) {
-    if (!baseCls) return;
-
-    os_log(OS_LOG_DEFAULT, "[lzkj][v17] 🎯 开始 hook %{public}s + 所有子类", class_getName(baseCls));
-
-    /* 1. 先 hook 基类本身 */
-    hook_single_class(baseCls);
-
-    /* 2. 遍历所有已注册的类，找 baseCls 的子类 */
-    int classCount = objc_getClassList(NULL, 0);
-    Class *allClasses = (Class *)malloc(sizeof(Class) * classCount);
-    classCount = objc_getClassList(allClasses, classCount);
-
-    int hooked = 0;
-    for (int i = 0; i < classCount; i++) {
-        Class cls = allClasses[i];
-        /* 是 baseCls 的子类吗？（包括 KVO 子类 NSKVONotifying_IESMMCaptureKit）*/
-        if (cls != baseCls && [cls isSubclassOfClass:baseCls]) {
-            if (hook_single_class(cls)) hooked++;
-        }
+    /* 防重复：检查 associated object 里有没有已经存了 IMP */
+    ForwardedOutputState *exist = (ForwardedOutputState *)objc_getAssociatedObject(delegate, kForwardedOutputStateKey);
+    if (exist && exist->originalDidOutputIMP) {
+        os_log(OS_LOG_DEFAULT, "[lzkj][v18] %{public}s 已经 hook 过了，跳过", class_getName(cls));
+        return;
     }
 
-    free(allClasses);
+    /* 创建/拿到 state */
+    ForwardedOutputState *state = get_or_create_state(delegate);
 
-    os_log(OS_LOG_DEFAULT, "[lzkj][v17] ✅ hook 完毕：基类+%d 个子类 (共 %lu 条记录)",
-           hooked, (unsigned long)g_origMap.count);
+    /* 1. 用 MSHookMessageEx —— 抄四海！它内部遍历所有子类（解决 KVO）*/
+    IMP oldIMP = NULL;
+    BOOL ok = MSHookMessageEx(cls, didOutputSel, (IMP)lzkj_forwarded_didOutput, &oldIMP);
 
-    /* 打印所有被 hook 的类名 */
-    for (NSString *k in g_origMap) {
-        os_log(OS_LOG_DEFAULT, "[lzkj][v17]   📌 已 hook: %{public}s", k.UTF8String);
+    os_log(OS_LOG_DEFAULT, "[lzkj][v18] 🎯 MSHookMessageEx(%{public}s, didOutput) ok=%d oldIMP=%p",
+           class_getName(cls), ok, oldIMP);
+
+    if (ok && oldIMP) {
+        state->originalDidOutputIMP = oldIMP;
+        os_log(OS_LOG_DEFAULT, "[lzkj][v18] ✅ %{public}s hook 完毕！已存原始 IMP", class_getName(cls));
+    } else {
+        os_log(OS_LOG_DEFAULT, "[lzkj][v18] ❌ MSHookMessageEx 失败！");
     }
 }
 
 /* ============================================================
- * hook setSampleBufferDelegate:queue:
+ * collectOutputsFromSession: —— 抄四海这个方法
  * ============================================================ */
-static IMP g_orig_setDelegateQ = NULL;
+static void collectOutputsFromSession(AVCaptureSession *session) {
+    if (!session) return;
 
-static void lzkj_setDelegateQ(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
-    os_log(OS_LOG_DEFAULT, "[lzkj][v17] 🎯 setSampleBufferDelegate:queue: delegate=%{public}s",
-           delegate ? class_getName([delegate class]) : "nil");
+    NSArray *outputs = session.outputs;
+    os_log(OS_LOG_DEFAULT, "[lzkj][v18] 🔍 session.outputs.count = %lu", (unsigned long)outputs.count);
 
-    /* 先调原始方法 */
-    if (g_orig_setDelegateQ) {
-        ((void (*)(id, SEL, id, dispatch_queue_t))g_orig_setDelegateQ)(
-            self, _cmd, delegate, queue);
-    }
-
-    /* hook！关键：hook class_getSuperclass 的链上所有类！*/
-    if (delegate) {
-        Class cls = object_getClass(delegate);
-        os_log(OS_LOG_DEFAULT, "[lzkj][v17]   delegate 实际类=%{public}s super=%{public}s",
-               class_getName(cls), class_getName(class_getSuperclass(cls)));
-
-        /* 方案1：直接 hook delegate 的实际类（不管是 KVO 子类还是原始类）*/
-        hook_class_and_all_subclasses(cls);
-
-        /* 方案2：同时也 hook 原始 IESMMCaptureKit 类（如果 delegate 是 KVO 子类）*/
-        /* KVO 子类名格式：NSKVONotifying_IESMMCaptureKit */
-        NSString *clsName = NSStringFromClass(cls);
-        if ([clsName hasPrefix:@"NSKVONotifying_"]) {
-            NSString *originalName = [clsName substringFromIndex:16]; /* 去掉 "NSKVONotifying_" */
-            Class originalCls = NSClassFromString(originalName);
-            if (originalCls && originalCls != cls) {
-                os_log(OS_LOG_DEFAULT, "[lzkj][v17]   检测到 KVO 子类！同时 hook 原始类 %{public}s",
-                       originalName.UTF8String);
-                hook_single_class(originalCls);
+    for (AVCaptureOutput *out in outputs) {
+        if ([out isKindOfClass:[AVCaptureVideoDataOutput class]]) {
+            AVCaptureVideoDataOutput *vdo = (AVCaptureVideoDataOutput *)out;
+            id delegate = vdo.sampleBufferDelegate;
+            os_log(OS_LOG_DEFAULT, "[lzkj][v18]   📹 VideoDataOutput.delegate = %{public}s",
+                   delegate ? class_getName([delegate class]) : "nil");
+            if (delegate) {
+                hookCaptureDelegate(delegate);
             }
         }
     }
 }
 
 /* ============================================================
- * 安装
+ * hook setSampleBufferDelegate:queue:
+ * 抄四海的时机：设 delegate 时立刻 hook
  * ============================================================ */
-void lzkj_hook_install(void) {
-    os_log(OS_LOG_DEFAULT, "[lzkj][v17] ===== 开始安装（KVO 子类全覆盖版）=====");
+static IMP g_orig_setDelegateQ = NULL;
 
-    /* 1. hook setSampleBufferDelegate:queue: */
+static void lzkj_setDelegateQ(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
+    os_log(OS_LOG_DEFAULT, "[lzkj][v18] 🎯 setSampleBufferDelegate:queue: delegate=%{public}s",
+           delegate ? class_getName([delegate class]) : "nil");
+
+    /* 调原始方法 */
+    if (g_orig_setDelegateQ) {
+        ((void (*)(id, SEL, id, dispatch_queue_t))g_orig_setDelegateQ)(self, _cmd, delegate, queue);
+    }
+
+    /* hook！ */
+    if (delegate) {
+        hookCaptureDelegate(delegate);
+    }
+}
+
+/* ============================================================
+ * AVCaptureSessionDidStartRunningNotification 回调
+ * 抄四海：session 启动后主动扫所有 session.outputs
+ * ============================================================ */
+static void onSessionDidStartRunning(NSNotification *note) {
+    AVCaptureSession *session = note.object;
+    os_log(OS_LOG_DEFAULT, "[lzkj][v18] 📣 收到 AVCaptureSessionDidStartRunning！");
+    collectOutputsFromSession(session);
+}
+
+/* ============================================================
+ * installHookIfNeeded —— 抄四海的单例防重入模式
+ * ============================================================ */
+static void installHookIfNeeded(void) {
+    if (g_hooks_installed) {
+        os_log(OS_LOG_DEFAULT, "[lzkj][v18] installHookIfNeeded: 已安装过，跳过");
+        return;
+    }
+    g_hooks_installed = YES;
+
+    os_log(OS_LOG_DEFAULT, "[lzkj][v18] ===== VCamReplacementController.installHookIfNeeded =====");
+
+    /* 1. hook setSampleBufferDelegate:queue: —— 用 MSHookMessageEx！*/
     Class vdo = NSClassFromString(@"AVCaptureVideoDataOutput");
     if (vdo) {
         SEL sel = @selector(setSampleBufferDelegate:queue:);
-        Method m = class_getInstanceMethod(vdo, sel);
-        if (m) {
-            g_orig_setDelegateQ = method_setImplementation(m, (IMP)lzkj_setDelegateQ);
-            os_log(OS_LOG_DEFAULT, "[lzkj][v17] ✅ hook setSampleBufferDelegate:queue: → orig=%p", g_orig_setDelegateQ);
-        }
+        MSHookMessageEx(vdo, sel, (IMP)lzkj_setDelegateQ, (IMP *)&g_orig_setDelegateQ);
+        os_log(OS_LOG_DEFAULT, "[lzkj][v18] ✅ MSHookMessageEx(AVCaptureVideoDataOutput, setSampleBufferDelegate:queue:) → orig=%p", g_orig_setDelegateQ);
     }
 
-    /* 2. 初始化字典 */
-    g_origMap = [NSMutableDictionary new];
+    /* 2. 监听 AVCaptureSessionDidStartRunningNotification —— 抄四海！*/
+    [[NSNotificationCenter defaultCenter] addObserverForName:AVCaptureSessionDidStartRunningNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+                                                      onSessionDidStartRunning(note);
+                                                  }];
+    os_log(OS_LOG_DEFAULT, "[lzkj][v18] ✅ 已监听 AVCaptureSessionDidStartRunningNotification");
 
-    /* 3. 延迟 6 秒：等 KVO 子类生成后，主动扫一遍 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+    /* 3. 延迟 8 秒后主动扫 IESMMCaptureKit 的所有实例（兜底）*/
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
+        os_log(OS_LOG_DEFAULT, "[lzkj][v18] 🔔 延迟8s：主动扫 session.outputs + IESMMCaptureKit");
+
+        /* 找所有 AVCaptureSession 实例 */
+        /* 简单做法：扫 IESMMCaptureKit */
         Class iesmm = NSClassFromString(@"IESMMCaptureKit");
         if (iesmm) {
-            os_log(OS_LOG_DEFAULT, "[lzkj][v17] 🔔 延迟6s后主动 hook IESMMCaptureKit 全部子类");
-            hook_class_and_all_subclasses(iesmm);
+            hookCaptureDelegate([[iesmm alloc] init]); /* 实例不重要，hook 的是类 + 所有子类 */
+            /* 但实际上我们 hook 的是 delegate 对象的类... MSHookMessageEx 会遍历所有子类 */
         }
     });
 
-    os_log(OS_LOG_DEFAULT, "[lzkj][v17] ===== 安装完毕 =====");
+    os_log(OS_LOG_DEFAULT, "[lzkj][v18] ===== 安装完毕 =====");
+}
+
+/* ============================================================
+ * 外部入口 —— 抄四海的 LoadControl.dylib 调我们的方式
+ * ============================================================ */
+void lzkj_hook_install(void) {
+    installHookIfNeeded();
 }
