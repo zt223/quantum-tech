@@ -45,6 +45,21 @@ void lzkj_replacement_stats(long *replaced, long *passthrough, long *err) {
     if (err)         *err         = __atomic_load_n(&g_repl_err, __ATOMIC_RELAXED);
 }
 
+/* 面板「恢复真实相机 / 恢复 USB 画面」开关。
+ * 置 1 后 didOutput 直接走原始 IMP（真机画面），不再用 USB 帧。 */
+static volatile int g_force_passthrough = 0;
+
+__attribute__((visibility("default"), used))
+void lzkj_set_force_passthrough(int on) {
+    g_force_passthrough = on ? 1 : 0;
+    os_log(OS_LOG_DEFAULT, "[lzkj][panel] %{public}s", on ? "恢复真实相机" : "恢复 USB 画面");
+}
+
+__attribute__((visibility("default"), used))
+int lzkj_get_force_passthrough(void) {
+    return g_force_passthrough;
+}
+
 /* ============================================================
  * VCamHookState —— NSObject subclass（修复 v21 crash 的核心！）
  *
@@ -215,7 +230,7 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
     /* 2. 查 USB 缓冲 */
     CVPixelBufferRef usbPx = (CVPixelBufferRef)vcam_buffer_pop_latest(NULL);
 
-    if (usbPx && state->replacementEnabled) {
+    if (usbPx && state->replacementEnabled && !g_force_passthrough) {
         /* v28：缓存格式描述。以前每帧都 CMVideoFormatDescriptionCreateForImageBuffer，
          * 20fps 下会持续产生临时对象，加重内存压力（曾直接把 App 拖到 Jetsam）。 */
         static CMVideoFormatDescriptionRef s_usbFmt = NULL;
@@ -279,6 +294,9 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
         }
 
         /* usbPx 要 release */
+        CVBufferRelease(usbPx);
+    } else if (usbPx) {
+        /* 真实相机模式：帧还是弹出来了，必须释放，否则每帧漏一个 pixel buffer */
         CVBufferRelease(usbPx);
     }
 

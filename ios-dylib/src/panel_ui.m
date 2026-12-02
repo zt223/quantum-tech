@@ -1,22 +1,26 @@
 /*
- * panel_ui.m —— 手机端「USB 直连」悬浮面板（参照四海原版面板）
+ * panel_ui.m —— 手机端「LiveCam」面板（照四海原版面板复刻）
  *
- * 背景：
- *   四海手机端有独立的 LiveCam 面板，用户可以在里面开关 USB 直连、看连接状态。
- *   我们自研 dylib 之前没有任何 UI，监听只在 +load 时起一次：
- *   一旦掉线 / bind 失败 / 用户想手动重启，只能把抖音上滑杀掉重开。这个面板就是补这个缺口。
+ * 参照的原版形态（见 _analysis/vcam_36.png、vcam_panel.png）：
+ *   - 右侧一个悬浮圆点入口，点开弹面板
+ *   - 面板标题 LiveCam，副标题「选择来源模式」
+ *   - 来源模式分段：DY / xhs 专属
+ *   - 说明两行：「以下操作使用：DY 原有逻辑」「当前运行：USB 画面已连接」
+ *   - 一排通道按钮：数据线 / 网络 / HLS（原版三种接收方式，我们只实现了数据线）
+ *   - 控制按钮：暂停接收 / 重新连接 / 恢复真实相机 / 检测
+ *   - 底部关闭面板
  *
- * 形态：
- *   - 收起：右侧一个 54pt 半透明悬浮球，上面状态点（灰/黄/绿/红）
- *   - 展开：点球弹出一张卡片，含开关、状态、分辨率、接收/解码帧、丢帧、错误、替换、缓冲、内存
- *   - 球和卡片都可拖动，位置不挡画面
+ * 与原版的差别（诚实说明）：
+ *   原版面板里的「相册 / 文件 / 推流」（手机本地视频源）、循环/镜像/显示/静音/环境音/扬声器/旋转、
+ *   画面调节这些属于完整的回放与本地媒体层，自研 dylib 目前只做「PC 经 USB 推 H264 → 手机替换相机」，
+ *   所以这些项没有放上去，避免做成点不动的假按钮。
  *
- * 实现要点（都踩过坑）：
- *   1) 用独立 UIWindow（windowLevel = Alert+100）才能盖在抖音全屏视频上；
- *      窗口和 rootView 的 hitTest 都要「没点到子视图就返回 nil」，否则整屏触摸被吞。
- *   2) iOS13+ 必须绑定有效的 UIWindowScene，否则 window 不显示；
- *      +load 阶段 scene 往往还没 ForegroundActive，所以每 0.5s 重绑一次。
- *   3) 不能在后台线程碰 UIKit —— usb_direct_start 会在新线程跑 socket，UI 更新只走主线程 timer。
+ * 实现要点（踩过的坑）：
+ *   1) 必须用独立 UIWindow（level = Alert+100）才能盖在抖音全屏视频上；
+ *      window 和 rootView 的 hitTest 在没点到子视图时必须返回 nil，否则整屏触摸被吞。
+ *   2) iOS13+ 必须绑定有效 UIWindowScene，否则窗口不显示；+load 阶段 scene 通常还没 ForegroundActive，
+ *      所以每 0.5s 重绑一次。
+ *   3) UI 只在主线程 timer 里更新；socket 线程绝不能碰 UIKit。
  */
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -28,25 +32,29 @@
 #include "vtb_decoder.h"
 #include "vcam_buffer.h"
 
-/* vcam_bridge.m 提供 */
+/* vcam_bridge.m */
 extern int  lzkj_usb_service_start(void);
 extern void lzkj_usb_service_stop(void);
-/* rtc_hook.m 提供 */
+extern int  lzkj_receive_is_paused(void);
+extern void lzkj_receive_set_paused(int p);
+/* rtc_hook.m */
 extern void lzkj_replacement_stats(long *replaced, long *passthrough, long *err);
+extern void lzkj_set_force_passthrough(int on);
+extern int  lzkj_get_force_passthrough(void);
 
-#define CARD_W   252.0
-#define CARD_H   234.0
-#define BALL_D    54.0
+#define BALL_D    46.0
+#define PANEL_H  436.0
+#define PAD       14.0
 #define MARGIN    10.0
 
-static double panel_resident_mb(void) {
+static double panel_mem_mb(void) {
     struct mach_task_basic_info info;
     mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
     if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &cnt) != KERN_SUCCESS) return -1;
     return (double)info.resident_size / 1048576.0;
 }
 
-/* ===== 触摸穿透：没点到子视图就返回 nil，否则整屏被吞 ===== */
+/* ===== 触摸穿透：没点到子视图就返回 nil ===== */
 @interface LZKJPassWindow : UIWindow
 @end
 @implementation LZKJPassWindow
@@ -77,46 +85,58 @@ static double panel_resident_mb(void) {
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
 @end
 
-/* ===== 面板控制器 ===== */
+/* ===== 面板 ===== */
 @interface LZKJPanelController : NSObject
 + (instancetype)shared;
 - (void)install;
 @end
 
-/* 私有方法前置声明（同文件后定义，避免 clang 把返回值当 id） */
 @interface LZKJPanelController ()
 - (void)build;
 - (void)tick;
-- (void)layout;
+- (void)layoutAll;
 - (UIWindowScene *)activeScene;
 - (void)attachIfNeeded;
-- (void)onTapBall;
-- (void)onSwitch;
-- (void)onPan:(UIPanGestureRecognizer *)g;
+- (void)toggleExpanded;
 - (void)collapse;
+- (void)onPan:(UIPanGestureRecognizer *)g;
+- (void)onChannel:(UIButton *)sender;
+- (void)onPause;
+- (void)onReconnect;
+- (void)onRestoreCam;
+- (void)onDetect;
+- (NSString *)stateText;
+- (UIColor *)stateColor;
+- (UIButton *)makeBtn:(NSString *)title action:(SEL)sel;
 @end
 
 @implementation LZKJPanelController {
     LZKJPassWindow *_win;
-    UIView        *_ball;
-    UILabel       *_ballText;
-    UIView        *_dot;
-    UIView        *_card;
-    UILabel       *_title;
-    UILabel       *_state;
-    UIView        *_dot2;
-    UISwitch      *_sw;
-    UILabel       *_info;
-    UILabel       *_hint;
-    CGPoint        _anchor;
-    CGPoint        _dragStart;
-    BOOL           _expanded;
-    NSTimer       *_timer;
-    double         _lastDecoded;
+    UIView    *_ball;
+    UILabel   *_ballDots;
+    UIView    *_ballDot;
+    UIView    *_panel;
+    UILabel   *_title;
+    UILabel   *_subtitle;
+    UILabel   *_note;
+    UISegmentedControl *_seg;
+    NSMutableArray<UIButton *> *_chanBtns;
+    UIButton  *_pauseBtn;
+    UIButton  *_reconnectBtn;
+    UIButton  *_restoreBtn;
+    UIButton  *_detectBtn;
+    UIButton  *_closeBtn;
+    UILabel   *_stats;
+    CGPoint    _anchor;
+    CGPoint    _dragStart;
+    CGFloat    _panelW;
+    BOOL       _expanded;
+    NSTimer   *_timer;
+    double     _lastDecoded;
     NSTimeInterval _lastTick;
-    double         _fps;
-    BOOL           _installed;
-    BOOL           _built;
+    double     _fps;
+    BOOL       _installed;
+    BOOL       _built;
 }
 
 + (instancetype)shared {
@@ -140,6 +160,20 @@ static double panel_resident_mb(void) {
     });
 }
 
+/* ---------- 小工具 ---------- */
+static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alpha:a]; }
+
+- (UIButton *)makeBtn:(NSString *)title action:(SEL)sel {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:13.5];
+    b.backgroundColor = clr(0.945, 1.0);
+    [b setTitleColor:clr(0.14, 1.0) forState:UIControlStateNormal];
+    b.layer.cornerRadius = 10.0;
+    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
 /* ---------- 构建 ---------- */
 - (void)build {
     if (_built) return;
@@ -160,99 +194,134 @@ static double panel_resident_mb(void) {
     _win.hidden = NO;
 
     UIView *root = _win.rootViewController.view;
-    /* ---- 悬浮球 ---- */
+
+    _panelW = MIN(302.0, screen.size.width - 2 * MARGIN);
+
+    /* ---- 悬浮入口（原版是右侧绿色圆点） ---- */
     _ball = [[UIView alloc] initWithFrame:CGRectMake(0, 0, BALL_D, BALL_D)];
-    _ball.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
+    _ball.backgroundColor = [UIColor colorWithRed:0.20 green:0.78 blue:0.42 alpha:0.95];
     _ball.layer.cornerRadius = BALL_D / 2.0;
-    _ball.layer.borderWidth = 1.0;
-    _ball.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
     _ball.layer.shadowColor = [UIColor blackColor].CGColor;
     _ball.layer.shadowOpacity = 0.35;
     _ball.layer.shadowRadius = 6.0;
     _ball.layer.shadowOffset = CGSizeMake(0, 2);
     _ball.userInteractionEnabled = YES;
 
-    _ballText = [[UILabel alloc] initWithFrame:CGRectMake(0, BALL_D / 2.0 - 8, BALL_D, 16)];
-    _ballText.text = @"USB";
-    _ballText.textColor = [UIColor whiteColor];
-    _ballText.font = [UIFont boldSystemFontOfSize:11];
-    _ballText.textAlignment = NSTextAlignmentCenter;
-    _ballText.userInteractionEnabled = NO;
-    [_ball addSubview:_ballText];
+    _ballDots = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, BALL_D, BALL_D)];
+    _ballDots.text = @"•••";
+    _ballDots.textColor = [UIColor whiteColor];
+    _ballDots.font = [UIFont boldSystemFontOfSize:16];
+    _ballDots.textAlignment = NSTextAlignmentCenter;
+    _ballDots.userInteractionEnabled = NO;
+    [_ball addSubview:_ballDots];
 
-    _dot = [[UIView alloc] initWithFrame:CGRectMake(BALL_D - 17, 7, 10, 10)];
-    _dot.layer.cornerRadius = 5.0;
-    _dot.backgroundColor = [UIColor grayColor];
-    _dot.userInteractionEnabled = NO;
-    [_ball addSubview:_dot];
+    _ballDot = [[UIView alloc] initWithFrame:CGRectMake(BALL_D - 15, 5, 9, 9)];
+    _ballDot.layer.cornerRadius = 4.5;
+    _ballDot.backgroundColor = clr(1.0, 1.0);
+    _ballDot.userInteractionEnabled = NO;
+    [_ball addSubview:_ballDot];
 
-    [_ball addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onTapBall)]];
+    [_ball addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleExpanded)]];
     [_ball addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)]];
 
-    /* ---- 卡片 ---- */
-    _card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, CARD_W, CARD_H)];
-    _card.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.91];
-    _card.layer.cornerRadius = 16.0;
-    _card.layer.borderWidth = 1.0;
-    _card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
-    _card.layer.shadowColor = [UIColor blackColor].CGColor;
-    _card.layer.shadowOpacity = 0.4;
-    _card.layer.shadowRadius = 12.0;
-    _card.layer.shadowOffset = CGSizeMake(0, 4);
-    _card.hidden = YES;
+    /* ---- 面板 ---- */
+    _panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, _panelW, PANEL_H)];
+    _panel.backgroundColor = clr(1.0, 0.96);
+    _panel.layer.cornerRadius = 18.0;
+    _panel.layer.shadowColor = [UIColor blackColor].CGColor;
+    _panel.layer.shadowOpacity = 0.35;
+    _panel.layer.shadowRadius = 16.0;
+    _panel.layer.shadowOffset = CGSizeMake(0, 6);
+    _panel.hidden = YES;
 
-    _title = [[UILabel alloc] initWithFrame:CGRectMake(14, 12, 160, 20)];
-    _title.text = @"USB 直连";
-    _title.textColor = [UIColor whiteColor];
-    _title.font = [UIFont boldSystemFontOfSize:15];
-    _title.userInteractionEnabled = YES;
-    [_title addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)]];
-    [_card addSubview:_title];
+    CGFloat inner = _panelW - 2 * PAD;
 
-    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.frame = CGRectMake(CARD_W - 40, 6, 32, 30);
-    [close setTitle:@"✕" forState:UIControlStateNormal];
-    [close setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.55] forState:UIControlStateNormal];
-    close.titleLabel.font = [UIFont systemFontOfSize:15];
-    [close addTarget:self action:@selector(collapse) forControlEvents:UIControlEventTouchUpInside];
-    [_card addSubview:close];
+    _title = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 12, inner, 26)];
+    _title.text = @"LiveCam";
+    _title.textColor = clr(0.10, 1.0);
+    _title.font = [UIFont boldSystemFontOfSize:19];
+    _title.textAlignment = NSTextAlignmentCenter;
+    [_panel addSubview:_title];
 
-    _dot2 = [[UIView alloc] initWithFrame:CGRectMake(14, 47, 10, 10)];
-    _dot2.layer.cornerRadius = 5.0;
-    _dot2.backgroundColor = [UIColor grayColor];
-    [_card addSubview:_dot2];
+    _subtitle = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 38, inner, 16)];
+    _subtitle.text = @"选择来源模式";
+    _subtitle.textColor = clr(0.45, 1.0);
+    _subtitle.font = [UIFont systemFontOfSize:11];
+    _subtitle.textAlignment = NSTextAlignmentCenter;
+    [_panel addSubview:_subtitle];
 
-    _state = [[UILabel alloc] initWithFrame:CGRectMake(30, 39, CARD_W - 100, 22)];
-    _state.text = @"未监听";
-    _state.textColor = [UIColor whiteColor];
-    _state.font = [UIFont systemFontOfSize:13];
-    [_card addSubview:_state];
+    _seg = [[UISegmentedControl alloc] initWithItems:@[@"DY", @"xhs 专属"]];
+    _seg.frame = CGRectMake(PAD, 60, inner, 32);
+    _seg.selectedSegmentIndex = 0;
+    _seg.tintColor = clr(0.90, 1.0);
+    [_seg setEnabled:NO forSegmentAtIndex:1];   /* 只走 DY 逻辑，xhs 未接入 */
+    [_panel addSubview:_seg];
 
-    _sw = [[UISwitch alloc] initWithFrame:CGRectMake(CARD_W - 14 - 51, 34, 51, 31)];
-    _sw.onTintColor = [UIColor colorWithRed:0.18 green:0.78 blue:0.45 alpha:1.0];
-    _sw.transform = CGAffineTransformMakeScale(0.82, 0.82);
-    [_sw addTarget:self action:@selector(onSwitch) forControlEvents:UIControlEventValueChanged];
-    [_card addSubview:_sw];
+    _note = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 98, inner, 34)];
+    _note.numberOfLines = 2;
+    _note.textColor = clr(0.42, 1.0);
+    _note.font = [UIFont systemFontOfSize:10.5];
+    _note.textAlignment = NSTextAlignmentCenter;
+    _note.text = @"以下操作使用：DY 原有逻辑\n当前运行：未监听";
+    [_panel addSubview:_note];
 
-    _info = [[UILabel alloc] initWithFrame:CGRectMake(14, 70, CARD_W - 28, 130)];
-    _info.numberOfLines = 0;
-    _info.textColor = [UIColor colorWithWhite:1.0 alpha:0.82];
-    _info.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightRegular];
-    _info.text = @"--";
-    [_card addSubview:_info];
+    /* 通道行：数据线 / 网络 / HLS */
+    _chanBtns = [NSMutableArray array];
+    CGFloat cw = (inner - 16.0) / 3.0;
+    NSArray *chanTitles = @[@"数据线", @"网络", @"HLS"];
+    for (int i = 0; i < 3; i++) {
+        UIButton *b = [self makeBtn:chanTitles[i] action:@selector(onChannel:)];
+        b.frame = CGRectMake(PAD + i * (cw + 8.0), 140, cw, 36);
+        b.tag = i;
+        [_panel addSubview:b];
+        [_chanBtns addObject:b];
+    }
 
-    _hint = [[UILabel alloc] initWithFrame:CGRectMake(14, CARD_H - 30, CARD_W - 28, 20)];
-    _hint.font = [UIFont systemFontOfSize:10];
-    _hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.45];
-    _hint.text = @"端口 38471";
-    [_card addSubview:_hint];
+    /* 控制行 */
+    CGFloat hw = (inner - 8.0) / 2.0;
+    _pauseBtn     = [self makeBtn:@"暂停接收" action:@selector(onPause)];
+    _pauseBtn.frame = CGRectMake(PAD, 186, hw, 40);
+    [_panel addSubview:_pauseBtn];
 
-    [root addSubview:_card];
+    _reconnectBtn = [self makeBtn:@"重新连接" action:@selector(onReconnect)];
+    _reconnectBtn.frame = CGRectMake(PAD + hw + 8.0, 186, hw, 40);
+    [_panel addSubview:_reconnectBtn];
+
+    _restoreBtn   = [self makeBtn:@"恢复真实相机" action:@selector(onRestoreCam)];
+    _restoreBtn.frame = CGRectMake(PAD, 234, hw, 40);
+    [_panel addSubview:_restoreBtn];
+
+    _detectBtn    = [self makeBtn:@"检测" action:@selector(onDetect)];
+    _detectBtn.frame = CGRectMake(PAD + hw + 8.0, 234, hw, 40);
+    [_panel addSubview:_detectBtn];
+
+    /* 统计块 */
+    _stats = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 284, inner, 92)];
+    _stats.numberOfLines = 0;
+    _stats.backgroundColor = clr(0.965, 1.0);
+    _stats.layer.cornerRadius = 10.0;
+    _stats.clipsToBounds = YES;
+    _stats.textColor = clr(0.22, 1.0);
+    _stats.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    _stats.text = @"  统计加载中…";
+    [_panel addSubview:_stats];
+
+    _closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _closeBtn.frame = CGRectMake(PAD, 386, inner, 40);
+    [_closeBtn setTitle:@"关闭面板" forState:UIControlStateNormal];
+    _closeBtn.titleLabel.font = [UIFont systemFontOfSize:14];
+    _closeBtn.backgroundColor = [UIColor colorWithRed:0.94 green:0.28 blue:0.34 alpha:1.0];
+    [_closeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _closeBtn.layer.cornerRadius = 10.0;
+    [_closeBtn addTarget:self action:@selector(collapse) forControlEvents:UIControlEventTouchUpInside];
+    [_panel addSubview:_closeBtn];
+
+    [root addSubview:_panel];
     [root addSubview:_ball];
 
     _anchor = CGPointMake(screen.size.width - BALL_D / 2.0 - MARGIN,
-                          screen.size.height * 0.62);
-    [self layout];
+                          screen.size.height * 0.66);
+    [self layoutAll];
 
     _lastTick = [NSDate timeIntervalSinceReferenceDate];
     _timer = [NSTimer timerWithTimeInterval:0.5 target:self selector:@selector(tick) userInfo:nil repeats:YES];
@@ -260,10 +329,11 @@ static double panel_resident_mb(void) {
 
     _built = YES;
     [self tick];
-    os_log(OS_LOG_DEFAULT, "[lzkj][panel] 面板已安装 %.0fx%.0f", screen.size.width, screen.size.height);
+    os_log(OS_LOG_DEFAULT, "[lzkj][panel] LiveCam 面板已安装 %.0fx%.0f",
+           screen.size.width, screen.size.height);
 }
 
-/* ---------- 窗口绑定 ---------- */
+/* ---------- 窗口/布局 ---------- */
 - (UIWindowScene *)activeScene {
     if (@available(iOS 13.0, *)) {
         for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
@@ -284,39 +354,36 @@ static double panel_resident_mb(void) {
             _win.hidden = NO;
             os_log(OS_LOG_DEFAULT, "[lzkj][panel] 已绑定 scene %.0fx%.0f",
                    _win.frame.size.width, _win.frame.size.height);
-            [self layout];
+            [self layoutAll];
         }
     }
 }
 
-/* ---------- 布局 ---------- */
-- (void)layout {
+- (void)layoutAll {
     CGRect b = _win.bounds;
     if (b.size.width < 1 || b.size.height < 1) b = [UIScreen mainScreen].bounds;
 
     _anchor.x = MAX(BALL_D / 2.0 + MARGIN, MIN(b.size.width - BALL_D / 2.0 - MARGIN, _anchor.x));
-    _anchor.y = MAX(BALL_D / 2.0 + MARGIN + 40.0, MIN(b.size.height - BALL_D / 2.0 - MARGIN, _anchor.y));
+    _anchor.y = MAX(BALL_D / 2.0 + MARGIN, MIN(b.size.height - BALL_D / 2.0 - MARGIN, _anchor.y));
     _ball.center = _anchor;
 
-    CGFloat x = _anchor.x - CARD_W + BALL_D / 2.0;
-    x = MAX(MARGIN, MIN(b.size.width - CARD_W - MARGIN, x));
-    CGFloat yAbove = _anchor.y - BALL_D / 2.0 - 10.0 - CARD_H;
-    CGFloat y = (yAbove >= MARGIN + 30.0) ? yAbove : (_anchor.y + BALL_D / 2.0 + 10.0);
-    _card.frame = CGRectMake(x, y, CARD_W, CARD_H);
+    CGFloat x = (b.size.width - _panelW) / 2.0;
+    CGFloat y = (b.size.height - PANEL_H) / 2.0;
+    y = MAX(40.0, MIN(b.size.height - PANEL_H - 20.0, y));
+    _panel.frame = CGRectMake(x, y, _panelW, PANEL_H);
 }
 
 /* ---------- 交互 ---------- */
-- (void)onTapBall {
+- (void)toggleExpanded {
     _expanded = !_expanded;
-    _card.hidden = !_expanded;
-    [self layout];
+    _panel.hidden = !_expanded;
+    if (_expanded) [self layoutAll];
     [self tick];
 }
 
 - (void)collapse {
     _expanded = NO;
-    _card.hidden = YES;
-    [self layout];
+    _panel.hidden = YES;
 }
 
 - (void)onPan:(UIPanGestureRecognizer *)g {
@@ -325,23 +392,104 @@ static double panel_resident_mb(void) {
     } else if (g.state == UIGestureRecognizerStateChanged) {
         CGPoint t = [g translationInView:_win];
         _anchor = CGPointMake(_dragStart.x + t.x, _dragStart.y + t.y);
-        [self layout];
+        [self layoutAll];
     }
 }
 
-- (void)onSwitch {
-    if (_sw.isOn) {
-        int rc = lzkj_usb_service_start();
-        os_log(OS_LOG_DEFAULT, "[lzkj][panel] 打开 USB 直连 rc=%d", rc);
-        if (rc != 0) {
-            _sw.on = NO;
-            _hint.text = @"启动失败：端口被占用或已在运行";
-        }
-    } else {
-        lzkj_usb_service_stop();
-        os_log(OS_LOG_DEFAULT, "[lzkj][panel] 关闭 USB 直连");
+- (void)onChannel:(UIButton *)sender {
+    if (sender.tag == 0) {
+        _note.text = [NSString stringWithFormat:@"以下操作使用：DY 原有逻辑\n当前运行：%@", [self stateText]];
+        return;
     }
+    _note.text = @"网络 / HLS 接收尚未接入\n当前版本只支持数据线（USB 直连）";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        self->_note.text = [NSString stringWithFormat:@"以下操作使用：DY 原有逻辑\n当前运行：%@", [self stateText]];
+    });
+    os_log(OS_LOG_DEFAULT, "[lzkj][panel] 通道 %{public}s 未接入", sender.titleLabel.text.UTF8String ?: "?");
+}
+
+- (void)onPause {
+    int p = !lzkj_receive_is_paused();
+    lzkj_receive_set_paused(p);
+    [_pauseBtn setTitle:(p ? @"继续接收" : @"暂停接收") forState:UIControlStateNormal];
+    _pauseBtn.backgroundColor = p ? [UIColor colorWithRed:1.0 green:0.82 blue:0.35 alpha:1.0] : clr(0.945, 1.0);
     [self tick];
+}
+
+- (void)onReconnect {
+    lzkj_usb_service_stop();
+    int rc = lzkj_usb_service_start();
+    lzkj_receive_set_paused(0);
+    [_pauseBtn setTitle:@"暂停接收" forState:UIControlStateNormal];
+    _pauseBtn.backgroundColor = clr(0.945, 1.0);
+    _note.text = (rc == 0)
+        ? @"已重新连接\n等待 PC 端开始推流"
+        : @"重新连接失败：端口被占用";
+    os_log(OS_LOG_DEFAULT, "[lzkj][panel] 重新连接 rc=%d", rc);
+    [self tick];
+}
+
+- (void)onRestoreCam {
+    int on = !lzkj_get_force_passthrough();
+    lzkj_set_force_passthrough(on);
+    [_restoreBtn setTitle:(on ? @"恢复 USB 画面" : @"恢复真实相机") forState:UIControlStateNormal];
+    _restoreBtn.backgroundColor = on ? [UIColor colorWithRed:1.0 green:0.82 blue:0.35 alpha:1.0] : clr(0.945, 1.0);
+    [self tick];
+}
+
+- (void)onDetect {
+    usb_direct_stats_t us;
+    usb_direct_get_stats(&us);
+    vtb_decoder_stats_t ds;
+    vtb_decoder_get_stats(&ds);
+    long rep = 0, pass = 0, rerr = 0;
+    lzkj_replacement_stats(&rep, &pass, &rerr);
+    os_log(OS_LOG_DEFAULT,
+           "[lzkj][panel][检测] running=%d connected=%d recv=%llu decode=%llu fps=%.1f drop=%llu err=%llu "
+           "session=%d %dx%d repl=%ld pass=%ld replerr=%ld buf=%d mem=%.0fMB paused=%d realcam=%d",
+           us.running, us.connected,
+           (unsigned long long)us.video_frames, (unsigned long long)ds.decoded, _fps,
+           (unsigned long long)ds.dropped, (unsigned long long)ds.errors,
+           ds.session, ds.width, ds.height,
+           rep, pass, rerr, vcam_buffer_count(), panel_mem_mb(),
+           lzkj_receive_is_paused(), lzkj_get_force_passthrough());
+    _note.text = @"检测结果已写入系统日志（lzkj）";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        self->_note.text = [NSString stringWithFormat:@"以下操作使用：DY 原有逻辑\n当前运行：%@", [self stateText]];
+    });
+}
+
+/* ---------- 状态 ---------- */
+- (NSString *)stateText {
+    usb_direct_stats_t us;
+    usb_direct_get_stats(&us);
+    vtb_decoder_stats_t ds;
+    vtb_decoder_get_stats(&ds);
+
+    if (lzkj_get_force_passthrough()) return @"真实相机";
+    if (lzkj_receive_is_paused()) return @"已暂停接收";
+    if (!us.running) return @"未监听";
+    if (!us.connected) return @"等待 PC 连接";
+    if (ds.decoded > 0) return @"USB 画面已连接";
+    if (ds.errors > 0) return @"解码失败";
+    return @"已连接 · 等首帧";
+}
+
+- (UIColor *)stateColor {
+    usb_direct_stats_t us;
+    usb_direct_get_stats(&us);
+    vtb_decoder_stats_t ds;
+    vtb_decoder_get_stats(&ds);
+
+    if (lzkj_get_force_passthrough()) return [UIColor colorWithRed:0.60 green:0.60 blue:0.62 alpha:1.0];
+    if (lzkj_receive_is_paused())    return [UIColor colorWithRed:1.00 green:0.78 blue:0.25 alpha:1.0];
+    if (!us.running)                 return [UIColor colorWithRed:0.60 green:0.60 blue:0.62 alpha:1.0];
+    if (!us.connected)               return [UIColor colorWithRed:1.00 green:0.78 blue:0.25 alpha:1.0];
+    if (ds.decoded > 0)              return [UIColor colorWithRed:0.16 green:0.76 blue:0.38 alpha:1.0];
+    if (ds.errors > 0)               return [UIColor colorWithRed:1.00 green:0.35 blue:0.32 alpha:1.0];
+    return [UIColor colorWithRed:1.00 green:0.78 blue:0.25 alpha:1.0];
 }
 
 /* ---------- 刷新 ---------- */
@@ -366,54 +514,31 @@ static double panel_resident_mb(void) {
         _lastTick = now;
     }
 
-    UIColor *color = [UIColor grayColor];
-    NSString *st = @"未监听";
-    NSString *hint = @"监听已关闭，打开开关重新开始";
+    /* 悬浮球颜色 = 当前状态 */
+    UIColor *c = [self stateColor];
+    _ball.backgroundColor = [c colorWithAlphaComponent:0.95];
 
-    if (us.running) {
-        if (!us.connected) {
-            color = [UIColor colorWithRed:1.00 green:0.78 blue:0.20 alpha:1.0];
-            st = @"等待 PC 连接";
-            hint = @"PC 端选择本机设备并开始推流";
-        } else if (ds.decoded > 0) {
-            color = [UIColor colorWithRed:0.20 green:0.85 blue:0.45 alpha:1.0];
-            st = @"推流中";
-            hint = [NSString stringWithFormat:@"端口 38471 · 已收 %.1f MB",
-                    (double)us.video_bytes / 1048576.0];
-        } else if (ds.errors > 0) {
-            color = [UIColor colorWithRed:1.00 green:0.35 blue:0.30 alpha:1.0];
-            st = @"解码失败";
-            hint = @"等关键帧重建，仍在失败就在 PC 端重开推流";
-        } else {
-            color = [UIColor colorWithRed:1.00 green:0.78 blue:0.20 alpha:1.0];
-            st = @"已连接 · 等首帧";
-            hint = @"等待 IDR 关键帧";
-        }
+    /* 通道按钮高亮：数据线常态激活 */
+    for (UIButton *b in _chanBtns) {
+        BOOL on = (b.tag == 0);
+        b.backgroundColor = on ? [UIColor colorWithRed:0.24 green:0.51 blue:0.96 alpha:1.0] : clr(0.945, 1.0);
+        [b setTitleColor:(on ? [UIColor whiteColor] : clr(0.55, 1.0)) forState:UIControlStateNormal];
     }
 
-    _dot.backgroundColor = color;
-    _dot2.backgroundColor = color;
-    _ball.layer.borderColor = [color colorWithAlphaComponent:0.85].CGColor;
-    _state.text = st;
-    _hint.text = hint;
+    /* 说明区（用户刚点了别的按钮时不要被覆盖） */
+    NSString *want = [NSString stringWithFormat:@"以下操作使用：DY 原有逻辑\n当前运行：%@", [self stateText]];
+    if ([_note.text hasPrefix:@"以下操作使用"]) _note.text = want;
 
-    if (!_sw.isTracking && _sw.isOn != (us.running != 0)) {
-        [_sw setOn:(us.running != 0) animated:YES];
-    }
+    if (!_expanded) return;
 
-    NSString *res = (ds.width > 0)
-        ? [NSString stringWithFormat:@"%dx%d", ds.width, ds.height]
-        : @"--";
-
-    _info.text = [NSString stringWithFormat:
-        @"分辨率   %@\n"
-        @"接收      %llu 帧\n"
-        @"解码      %llu 帧  %.1f fps\n"
-        @"丢帧      %llu\n"
-        @"错误      %llu\n"
-        @"替换      %ld 帧  透传 %ld\n"
-        @"缓冲      %d 帧  内存 %.0f MB",
-        res,
+    NSString *res = (ds.width > 0) ? [NSString stringWithFormat:@"%dx%d", ds.width, ds.height] : @"--";
+    _stats.text = [NSString stringWithFormat:
+        @"  分辨率 %@    会话 %@\n"
+        @"  接收 %llu 帧    解码 %llu 帧\n"
+        @"  帧率 %.1f fps    丢 %llu\n"
+        @"  错误 %llu    替换 %ld    透传 %ld\n"
+        @"  缓冲 %d 帧    内存 %.0f MB",
+        res, (ds.session ? @"就绪" : @"--"),
         (unsigned long long)us.video_frames,
         (unsigned long long)ds.decoded,
         _fps,
@@ -421,7 +546,7 @@ static double panel_resident_mb(void) {
         (unsigned long long)(ds.errors + rerr),
         rep, pass,
         vcam_buffer_count(),
-        panel_resident_mb()];
+        panel_mem_mb()];
 }
 
 @end

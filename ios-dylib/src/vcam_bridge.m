@@ -23,9 +23,19 @@
 
 extern void lzkj_hook_install(void);
 
+/* ===== 面板「暂停接收」开关 ===== */
+static volatile int g_paused = 0;
+
+int  lzkj_receive_is_paused(void) { return g_paused; }
+void lzkj_receive_set_paused(int p) {
+    g_paused = p ? 1 : 0;
+    os_log(OS_LOG_DEFAULT, "[lzkj][panel] %{public}s", p ? "暂停接收" : "继续接收");
+}
+
 static void on_frame(const hjud_frame_t *frame, void *userdata) {
     (void)userdata;
     if (!frame) return;
+    if (g_paused) return;   /* 暂停期间只维持心跳，不喂解码器 */
     switch (frame->type) {
         case HJUD_VIDEO:
             if (frame->payload_len > 0 && frame->payload_len <= HJUD_MAX_VIDEO) {
