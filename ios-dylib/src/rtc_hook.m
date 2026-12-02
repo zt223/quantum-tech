@@ -20,11 +20,21 @@
 #import <dispatch/dispatch.h>
 
 #include <os/log.h>
+#include <mach/mach.h>
 #include "vcam_buffer.h"
 #include "substrate.h"
 
 static long g_replaced = 0;
 static long g_passthrough = 0;
+static long g_repl_err = 0;
+
+/* 进程常驻内存（MB）——用来观察内存曲线，定位 Jetsam */
+static double lzkj_resident_mb(void) {
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &cnt) != KERN_SUCCESS) return -1;
+    return (double)info.resident_size / 1048576.0;
+}
 static BOOL g_hooks_installed = NO;
 
 /* ============================================================
@@ -198,13 +208,33 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
     CVPixelBufferRef usbPx = (CVPixelBufferRef)vcam_buffer_pop_latest(NULL);
 
     if (usbPx && state->replacementEnabled) {
-        CMVideoFormatDescriptionRef fmt = NULL;
-        CMSampleBufferRef newSB = NULL;
+        /* v28：缓存格式描述。以前每帧都 CMVideoFormatDescriptionCreateForImageBuffer，
+         * 20fps 下会持续产生临时对象，加重内存压力（曾直接把 App 拖到 Jetsam）。 */
+        static CMVideoFormatDescriptionRef s_usbFmt = NULL;
+        static size_t s_w = 0, s_h = 0;
+        static OSType s_pf = 0;
 
-        OSStatus s = CMVideoFormatDescriptionCreateForImageBuffer(
-            kCFAllocatorDefault, usbPx, &fmt);
+        size_t w  = CVPixelBufferGetWidth(usbPx);
+        size_t h  = CVPixelBufferGetHeight(usbPx);
+        OSType pf = CVPixelBufferGetPixelFormatType(usbPx);
 
-        if (s == noErr && fmt != NULL) {
+        if (!s_usbFmt || w != s_w || h != s_h || pf != s_pf) {
+            if (s_usbFmt) { CFRelease(s_usbFmt); s_usbFmt = NULL; }
+            OSStatus fs = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, usbPx, &s_usbFmt);
+            if (fs != noErr || !s_usbFmt) {
+                os_log(OS_LOG_DEFAULT, "[lzkj][v28] ⚠️ CMVideoFormatDescriptionCreate err=%d", (int)fs);
+                s_usbFmt = NULL;
+            } else {
+                s_w = w; s_h = h; s_pf = pf;
+                size_t cw = 0, ch = 0;
+                CVImageBufferRef camPx = sampleBuffer ? CMSampleBufferGetImageBuffer(sampleBuffer) : NULL;
+                if (camPx) { cw = CVPixelBufferGetWidth(camPx); ch = CVPixelBufferGetHeight(camPx); }
+                os_log(OS_LOG_DEFAULT, "[lzkj][v28] 替换格式描述就绪 USB=%zux%zu 相机=%zux%zu pf=%u mem=%.0fMB",
+                       w, h, cw, ch, (unsigned)pf, lzkj_resident_mb());
+            }
+        }
+
+        if (s_usbFmt) {
             CMSampleTimingInfo timing = {
                 .duration = CMTimeMake(1, 30),
                 .presentationTimeStamp = sampleBuffer
@@ -212,37 +242,36 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
                     : CMClockGetTime(CMClockGetHostTimeClock()),
                 .decodeTimeStamp = kCMTimeInvalid,
             };
-            s = CMSampleBufferCreateForImageBuffer(
-                kCFAllocatorDefault, usbPx, true, NULL, NULL, fmt, &timing, &newSB);
+            CMSampleBufferRef newSB = NULL;
+            OSStatus s = CMSampleBufferCreateForImageBuffer(
+                kCFAllocatorDefault, usbPx, true, NULL, NULL, s_usbFmt, &timing, &newSB);
 
             if (s == noErr && newSB != NULL) {
-                /* 成功：调原始 IMP */
                 typedef void (*DidOutputFn)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *);
                 ((DidOutputFn)state->originalDidOutputIMP)(self, _cmd, output, newSB, connection);
 
-                if (g_replaced % 100 == 0 || g_replaced < 5) {
-                    os_log(OS_LOG_DEFAULT, "[lzkj][v22] ✅ 替换 USB 帧 #%ld (fmt/pixelfmt/width/height: %p)",
-                           ++g_replaced, fmt);
-                } else {
-                    ++g_replaced;
+                ++g_replaced;
+                if (g_replaced == 1 || (g_replaced % 100) == 0) {
+                    os_log(OS_LOG_DEFAULT, "[lzkj][v28] ✅ 替换 USB 帧 #%ld %zux%zu mem=%.0fMB",
+                           g_replaced, w, h, lzkj_resident_mb());
                 }
 
-                /* release：所有都要 NULL check！*/
-                if (newSB) CFRelease(newSB);
-                if (fmt) CFRelease(fmt);
-                if (usbPx) CVBufferRelease(usbPx);
+                CFRelease(newSB);
+                CVBufferRelease(usbPx);
                 return;
             }
 
-            /* newSB 创建失败 → 清理 fmt，落回透传 */
-            os_log(OS_LOG_DEFAULT, "[lzkj][v22] ⚠️ CMSampleBufferCreate err=%d", (int)s);
-            if (fmt) CFRelease(fmt);
-        } else {
-            os_log(OS_LOG_DEFAULT, "[lzkj][v22] ⚠️ CMVideoFormatDescriptionCreate err=%d fmt=%p", (int)s, fmt);
+            /* newSB 创建失败 → 落回透传（限流打日志，避免刷爆） */
+            g_repl_err++;
+            if (g_repl_err <= 5 || (g_repl_err % 30) == 0) {
+                os_log(OS_LOG_DEFAULT, "[lzkj][v28] ⚠️ CMSampleBufferCreate err=%d (err#%ld)",
+                       (int)s, g_repl_err);
+            }
+            if (newSB) CFRelease(newSB);
         }
 
         /* usbPx 要 release */
-        if (usbPx) CVBufferRelease(usbPx);
+        CVBufferRelease(usbPx);
     }
 
     /* 3. 透传原始 sampleBuffer */

@@ -1,5 +1,6 @@
 #include <os/log.h>
 #include "usb_direct.h"
+#include "vtb_decoder.h"
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -83,8 +84,10 @@ static void *reader_thread(void *arg) {
         if (cli < 0) { if (g_running) perror("accept"); continue; }
         os_log(OS_LOG_DEFAULT, "[lzkj] connected!");
 
-        // recv 循环 —— iOS 线程栈只有 512KB，16MB 缓冲必须放堆上
-        const size_t buf_cap = 16 * 1024 * 1024;
+        // recv 循环 —— iOS 线程栈只有 512KB，缓冲必须放堆上。
+        // 4MB 足够（单帧最大 8MB 的极端情况交给 hjud_parse 的 -6 分片逻辑），
+        // 以前 16MB 在内存紧张的机器上会加重 Jetsam 风险。
+        const size_t buf_cap = 4 * 1024 * 1024;
         uint8_t *buf = (uint8_t *)malloc(buf_cap);
         if (!buf) { os_log(OS_LOG_DEFAULT, "[lzkj] malloc 失败"); close(cli); continue; }
         size_t  pending = 0;
@@ -134,6 +137,10 @@ static void *reader_thread(void *arg) {
         }
         free(buf);
         close(cli);
+        /* 断开就把解码会话作废：下一次连接一定从干净会话 + 关键帧开始。
+         * 以前会话跨连接复用，上一次被坏帧打坏（kVTInvalidSessionErr -12903）
+         * 之后，新连接所有帧都会失败，只能重启 App 才能恢复。 */
+        vtb_decoder_reset();
     }
     close(srv);
     return NULL;

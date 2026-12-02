@@ -1,13 +1,17 @@
 /*
  * vtb_decoder.c —— Annex-B H.264 → VideoToolbox 硬解 → CVPixelBuffer 环缓冲
  *
- * 关键点：
- *  1) 从流里抓 SPS(7)/PPS(8)，用 CMVideoFormatDescriptionCreateFromH264ParameterSets 建格式描述
- *  2) 再把 VCL NAL(1..5) 转成 AVCC（4 字节大端长度前缀）作为样本数据
- *  3) 用格式描述 + AVCC 建 CMSampleBuffer，送 VTDecompressionSession 解码
- *  4) 解码回调把 CVPixelBuffer 推进 vcam_buffer
+ * v28 关键修复：
+ *  1) 解码限流：在飞帧超过 3 个就丢新帧，避免 VT 队列堆积（堆积会把 App 拖到 Jetsam）
+ *  2) 会话失效自愈：VT 报 -12903(kVTInvalidSessionErr)/-12909(BadData) 时销毁会话，
+ *     等下一个 SPS/PPS + IDR 重建。以前会话一旦被打坏就被永久复用。
+ *  3) 新会话必须从 IDR 开始喂，避免 mid-GOP 起喂直接 BadData
+ *  4) 断连时 vtb_decoder_reset() —— 下一次连接一定是干净会话
+ *  5) 日志带内存占用（resident MB），内存曲线可见
  */
 #include <os/log.h>
+#include <stdatomic.h>
+#include <mach/mach.h>
 #include "vtb_decoder.h"
 #include "vcam_buffer.h"
 
@@ -18,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_NAL 64
+#define MAX_INFLIGHT 3
 
 static VTDecompressionSessionRef g_session = NULL;
 static CMVideoFormatDescriptionRef g_fmt = NULL;
@@ -26,10 +30,20 @@ static uint32_t g_sps_hash = 0;
 static int g_width  = 0;
 static int g_height = 0;
 
+static atomic_int g_inflight   = 0;   // 已提交但未回调的帧数
+static atomic_int g_need_idr   = 1;   // 新会话必须等 IDR
+static atomic_int g_need_reset = 0;   // 出错，等重建
+static long g_feed = 0, g_drop = 0, g_err = 0;
+
+static double resident_mb(void) {
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &cnt) != KERN_SUCCESS) return -1;
+    return (double)info.resident_size / 1048576.0;
+}
+
 /* ---------------- Annex-B 扫描 ---------------- */
 
-/* 从 from 开始找起始码；返回评审后的起始码偏移，*sc_len 写 3 或 4。
- * 若命中 3 字节起始码且前一字节为 0，则判定是 4 字节起始码（并回收前导 0）。 */
 static size_t scan_start(const uint8_t *buf, size_t len, size_t from, size_t *sc_len) {
     size_t i = from;
     while (i + 3 <= len) {
@@ -56,16 +70,24 @@ static void vtb_decode_cb(void *decompressionOutputRefCon, void *sourceFrameRefC
                           OSStatus status, VTDecodeInfoFlags flags,
                           CVImageBufferRef image, CMTime pts, CMTime dur) {
     (void)decompressionOutputRefCon; (void)sourceFrameRefCon; (void)flags; (void)dur;
+    atomic_fetch_sub(&g_inflight, 1);
     if (status != noErr || !image) {
-        os_log(OS_LOG_DEFAULT, "[lzkj] 解码回调失败 status=%d image=%p", (int)status, image);
+        g_err++;
+        /* 出错就把会话标记为待重建，别继续往坏会话里灌 */
+        atomic_store(&g_need_reset, 1);
+        if (g_err <= 5 || (g_err % 30) == 0) {
+            os_log(OS_LOG_DEFAULT, "[lzkj] 解码回调失败 status=%d image=%p (err#%ld inflight=%d mem=%.0fMB)",
+                   (int)status, image, g_err, atomic_load(&g_inflight), resident_mb());
+        }
         return;
     }
     double sec = CMTimeGetSeconds(pts);
     uint64_t pts_us = (sec > 0) ? (uint64_t)(sec * 1000000.0) : 0;
     vcam_buffer_push(image, pts_us);
     g_decoded_frames++;
-    if ((g_decoded_frames & 0x3F) == 1) {
-        os_log(OS_LOG_DEFAULT, "[lzkj] 已解码 %ld 帧", g_decoded_frames);
+    if ((g_decoded_frames % 30) == 1) {
+        os_log(OS_LOG_DEFAULT, "[lzkj] 已解码 %ld 帧 (feed=%ld drop=%ld err=%ld inflight=%d mem=%.0fMB)",
+               g_decoded_frames, g_feed, g_drop, g_err, atomic_load(&g_inflight), resident_mb());
     }
 }
 
@@ -80,6 +102,15 @@ static void destroy_session(void) {
     }
     if (g_fmt) { CFRelease(g_fmt); g_fmt = NULL; }
     g_width = g_height = 0;
+    g_sps_hash = 0;
+    atomic_store(&g_inflight, 0);
+}
+
+void vtb_decoder_reset(void) {
+    destroy_session();
+    atomic_store(&g_need_idr, 1);
+    atomic_store(&g_need_reset, 0);
+    os_log(OS_LOG_DEFAULT, "[lzkj] 解码会话已重置 mem=%.0fMB", resident_mb());
 }
 
 static int ensure_session(const uint8_t *sps, size_t sps_len,
@@ -102,7 +133,6 @@ static int ensure_session(const uint8_t *sps, size_t sps_len,
     CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(g_fmt);
     g_width = dims.width; g_height = dims.height;
 
-    /* 目标像素格式：摄像头常用的 NV12 视频范围，RTC 编码器最兼容 */
     int fmt_type = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CFNumberRef n_fmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fmt_type);
     CFMutableDictionaryRef io = CFDictionaryCreateMutable(
@@ -128,29 +158,43 @@ static int ensure_session(const uint8_t *sps, size_t sps_len,
     }
 
     g_sps_hash = h;
-    os_log(OS_LOG_DEFAULT, "[lzkj] VT 会话就绪 %dx%d", g_width, g_height);
+    atomic_store(&g_need_idr, 1);     // 新会话必须等 IDR
+    os_log(OS_LOG_DEFAULT, "[lzkj] VT 会话就绪 %dx%d mem=%.0fMB", g_width, g_height, resident_mb());
     return 0;
 }
 
 /* ---------------- 公开 API ---------------- */
 
 int vtb_decoder_init(void) {
-    vcam_buffer_init(6);
+    vcam_buffer_init(4);
     return 0;
 }
 
 int vtb_decoder_feed(const uint8_t *au, size_t au_len, uint64_t pts_us) {
     if (!au || au_len < 5) return -1;
 
-    /* 1) 先把 Annex-B 拆成 NAL 列表 */
+    /* 0) 上一次解码出错 → 会话作废，等重建 */
+    if (atomic_load(&g_need_reset)) {
+        destroy_session();
+        atomic_store(&g_need_reset, 0);
+        atomic_store(&g_need_idr, 1);
+    }
+
+    /* 1) 限流：解码跟不上就丢帧，绝不堆积（堆积 = 内存爆 = Jetsam 杀 App） */
+    if (atomic_load(&g_inflight) >= MAX_INFLIGHT) {
+        g_drop++;
+        return 0;
+    }
+
+    /* 2) Annex-B 拆 NAL */
     size_t sc_len = 0;
     size_t sc = scan_start(au, au_len, 0, &sc_len);
     if (sc == (size_t)-1) return -2;
 
     const uint8_t *sps = NULL, *pps = NULL;
     size_t sps_len = 0, pps_len = 0;
+    int is_idr = 0;
 
-    /* AVCC 输出缓冲（最多和输入一样大） */
     uint8_t *avcc = (uint8_t *)malloc(au_len + 64);
     if (!avcc) return -3;
     size_t avcc_len = 0;
@@ -170,6 +214,7 @@ int vtb_decoder_feed(const uint8_t *au, size_t au_len, uint64_t pts_us) {
         if (t == 7) { sps = n; sps_len = n_len; }
         else if (t == 8) { pps = n; pps_len = n_len; }
         else if (t >= 1 && t <= 5) {
+            if (t == 5) is_idr = 1;
             if (avcc_len + 4 + n_len <= au_len + 64) {
                 avcc[avcc_len++] = (uint8_t)(n_len >> 24);
                 avcc[avcc_len++] = (uint8_t)(n_len >> 16);
@@ -180,27 +225,25 @@ int vtb_decoder_feed(const uint8_t *au, size_t au_len, uint64_t pts_us) {
                 vcl_count++;
             }
         }
-        /* SPS/PPS/SEI/AUD 不进样本数据 */
-
         sc = next_sc; sc_len = next_sc_len;
     }
 
+    g_feed++;
+
     if (sps && pps) {
         int rc = ensure_session(sps, sps_len, pps, pps_len);
-        if (rc != 0) { free(avcc); return rc; }
+        if (rc != 0) { free(avcc); g_drop++; return rc; }
     }
 
-    static long g_feed_count = 0;
-    g_feed_count++;
-    if (!g_session || vcl_count == 0) {
-        if ((g_feed_count & 0x1F) == 1) {
-            os_log(OS_LOG_DEFAULT, "[lzkj] feed#%ld au=%d sps=%d pps=%d vcl=%d session=%d",
-                   g_feed_count, (int)au_len, sps ? 1 : 0, pps ? 1 : 0, vcl_count, g_session ? 1 : 0);
-        }
-        free(avcc); return 0;
+    if (!g_session || vcl_count == 0) { free(avcc); g_drop++; return 0; }
+
+    /* 3) 新会话必须从 IDR 开始，否则必 BadData */
+    if (atomic_load(&g_need_idr)) {
+        if (!is_idr) { free(avcc); g_drop++; return 0; }
+        atomic_store(&g_need_idr, 0);
     }
 
-    /* 2) 拷贝到 CMBlockBuffer（VT 异步解码，不能引用我们的临时内存） */
+    /* 4) 拷到 CMBlockBuffer（VT 异步，不能引用临时内存） */
     CMBlockBufferRef block = NULL;
     OSStatus st = CMBlockBufferCreateWithMemoryBlock(
         kCFAllocatorDefault, NULL, avcc_len, kCFAllocatorDefault, NULL,
@@ -211,7 +254,6 @@ int vtb_decoder_feed(const uint8_t *au, size_t au_len, uint64_t pts_us) {
     free(avcc);
     if (st != noErr) { CFRelease(block); return -5; }
 
-    /* 3) 建 CMSampleBuffer */
     CMSampleTimingInfo timing = {
         .duration = CMTimeMake(1, 30),
         .presentationTimeStamp = CMTimeMake((int64_t)pts_us, 1000000),
@@ -225,11 +267,18 @@ int vtb_decoder_feed(const uint8_t *au, size_t au_len, uint64_t pts_us) {
 
     VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression;
     VTDecodeInfoFlags out_flags = 0;
+    atomic_fetch_add(&g_inflight, 1);
     OSStatus rc = VTDecompressionSessionDecodeFrame(g_session, sample, flags, NULL, &out_flags);
     CFRelease(sample);
 
     if (rc != noErr) {
-        os_log(OS_LOG_DEFAULT, "[lzkj] VTDecodeFrame 失败 rc=%d", (int)rc);
+        atomic_fetch_sub(&g_inflight, 1);
+        g_err++;
+        atomic_store(&g_need_reset, 1);
+        if (g_err <= 5 || (g_err % 30) == 0) {
+            os_log(OS_LOG_DEFAULT, "[lzkj] VTDecodeFrame 失败 rc=%d (err#%ld mem=%.0fMB)",
+                   (int)rc, g_err, resident_mb());
+        }
         return -7;
     }
     return 0;

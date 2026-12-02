@@ -41,9 +41,8 @@ void vcam_buffer_push(CVImageBufferRef pixel, uint64_t pts_us) {
     pthread_mutex_lock(&g_lock);
     if (!g_buf) { pthread_mutex_unlock(&g_lock); return; }
     if (g_count == g_cap) {
-        // 满了，丢最旧的
-        int oldest = (g_head + 1) % g_cap;
-        if (g_buf[oldest]) CFRelease(g_buf[oldest]);
+        // 满了：覆盖最旧的那一格（g_head 就是最旧格），先释放它
+        if (g_buf[g_head]) { CFRelease(g_buf[g_head]); g_buf[g_head] = NULL; }
         g_count--;
     }
     g_buf[g_head] = CVBufferRetain(pixel);
