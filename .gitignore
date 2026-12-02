@@ -10,3 +10,19 @@ build-sim/
 ios-dylib/build/
 ios-dylib/dist/
 ios-dylib/_ipa_work/
+
+# ---- 本地临时产物（一次性脚本 / 抓包 / 中间件）----
+_*.py
+_*.json
+_*.h264
+_*.err
+_*.dylib
+_*.ips
+_art*
+_out*
+*.ipa
+*.zip
+*.ips
+venv/
+__pycache__/
+
