@@ -26,6 +26,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <time.h>
+#include <dlfcn.h>
 #include "substrate.h"
 #include "mini_fishhook.h"
 #include "audio_inject.h"
