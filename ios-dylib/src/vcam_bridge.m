@@ -95,12 +95,15 @@ static void lzkj_dylib_init(void) {
     }
 
     /* 3. ObjC 相关操作（hook_class_tree 里有 objc_getClassList！）
-     *    必须 dispatch 到 main queue，等 ObjC runtime ready 再执行 */
-    dispatch_async(dispatch_get_main_queue(), ^{
+     *    绝对不能在 constructor 直接调。dispatch_after 2 秒到 main queue，
+     *    确保 dyld 完成所有 dylib 加载 + App 自己的 +load/constructor 都跑完了，
+     *    ObjC runtime 完全 ready 再 hook。双重保险！ */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
         lzkj_objc_init();
     });
 
-    os_log(OS_LOG_DEFAULT, "[lzkj] ===== constructor 完成，ObjC init 已排队 =====");
+    os_log(OS_LOG_DEFAULT, "[lzkj] ===== constructor 完成，ObjC init 已延迟 2s 排队 =====");
 }
 
 __attribute__((destructor))
