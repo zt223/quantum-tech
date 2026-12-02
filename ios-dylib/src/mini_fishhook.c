@@ -54,6 +54,9 @@ static int lzkj_walk_image(const struct mach_header_64 *mh, intptr_t slide,
 
     const struct load_command *lc = NULL;
     const struct symtab_command *symtab = NULL;
+    /* indirect symbol table 属于 LC_DYSYMTAB，不是 LC_SYMTAB —— 
+     * indirectsymoff / nindirectsyms 都是 dysymtab_command 的字段 */
+    const struct dysymtab_command *dysym = NULL;
     const struct segment_command_64 *linkedit = NULL;
 
     /* 第一遍：找 LC_SYMTAB 与 __LINKEDIT */
@@ -61,6 +64,8 @@ static int lzkj_walk_image(const struct mach_header_64 *mh, intptr_t slide,
     for (uint32_t i = 0; i < mh->ncmds; i++) {
         if (lc->cmd == LC_SYMTAB) {
             symtab = (const struct symtab_command *)lc;
+        } else if (lc->cmd == LC_DYSYMTAB) {
+            dysym = (const struct dysymtab_command *)lc;
         } else if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
             if (strncmp(seg->segname, SEG_LINKEDIT, sizeof(seg->segname)) == 0) {
@@ -69,12 +74,12 @@ static int lzkj_walk_image(const struct mach_header_64 *mh, intptr_t slide,
         }
         lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
     }
-    if (!symtab || !linkedit) return 0;
+    if (!symtab || !linkedit || !dysym) return 0;
 
     const uint8_t *le_base = (const uint8_t *)(linkedit->vmaddr + (uint64_t)slide - linkedit->fileoff);
     const struct nlist_64 *nl    = (const struct nlist_64 *)(le_base + symtab->symoff);
     const char            *strtb = (const char *)(le_base + symtab->stroff);
-    const uint32_t        *ind   = (const uint32_t *)(le_base + symtab->indirectsymoff);
+    const uint32_t        *ind   = (const uint32_t *)(le_base + dysym->indirectsymoff);
 
     int hits = 0;
 
@@ -103,7 +108,7 @@ static int lzkj_walk_image(const struct mach_header_64 *mh, intptr_t slide,
 
                     for (size_t k = 0; k < n; k++) {
                         uint32_t slot = sect->reserved1 + (uint32_t)k;
-                        if (symtab->nindirectsyms && slot >= symtab->nindirectsyms) break;
+                        if (slot >= dysym->nindirectsyms) break;
 
                         uint32_t idx = ind[slot];
                         if (idx == INDIRECT_SYMBOL_LOCAL || idx == INDIRECT_SYMBOL_ABS) continue;
