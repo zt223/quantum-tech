@@ -45,6 +45,8 @@ static atomic_llong g_pause_acc   = 0;
 static atomic_llong g_pause_start = 0;
 
 static char g_name[128] = {0};
+static char g_cur_path[1024] = {0};   /* 当前素材的绝对路径，重启播放要用 */
+static int  g_pick_seq = 0;           /* 选素材序号：每次换视频换一个文件名，避免和旧 reader 抢同一文件 */
 
 static inline int64_t now_us(void) {
     return (int64_t)(CACurrentMediaTime() * 1000000.0);
@@ -57,19 +59,33 @@ static inline int still_alive(int mygen) {
 
 #pragma mark - 选文件
 
+/* 取"最上层"的窗口的 VC。
+ * 关键：panel_ui 用的是独立 UIWindow（windowLevel = Alert+100）且从不 makeKey，
+ * 如果这里按 keyWindow 取，拿到的是抖音的 rootVC —— 选择器会被 present 到抖音窗口里，
+ * 然后被面板窗口盖住，表现就是"点了相册没反应"。所以这里改成取层级最高的可见窗口。 */
 static UIViewController *lzkj_top_vc(void) {
-    UIWindow *win = nil;
+    NSArray<UIWindow *> *wins = nil;
     if (@available(iOS 13.0, *)) {
+        NSMutableArray *tmp = [NSMutableArray array];
         for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
             if (![sc isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)sc).windows) {
-                if (w.isKeyWindow) { win = w; break; }
-            }
-            if (win) break;
+            [tmp addObjectsFromArray:((UIWindowScene *)sc).windows];
         }
+        wins = tmp;
+    } else {
+        wins = UIApplication.sharedApplication.windows;
     }
-    if (!win) win = UIApplication.sharedApplication.keyWindow;
-    UIViewController *vc = win.rootViewController;
+
+    UIWindow *best = nil;
+    CGFloat bestLevel = -CGFLOAT_MAX;
+    for (UIWindow *w in wins) {
+        if (w.hidden || w.alpha < 0.01f) continue;
+        if (w.windowLevel > bestLevel) { bestLevel = w.windowLevel; best = w; }
+    }
+    if (!best) best = UIApplication.sharedApplication.keyWindow;
+    if (!best) return nil;
+
+    UIViewController *vc = best.rootViewController;
     while (vc.presentedViewController) vc = vc.presentedViewController;
     return vc;
 }
@@ -78,12 +94,15 @@ static UIViewController *lzkj_top_vc(void) {
 @end
 
 static LzkjAlbumPicker *g_picker = nil;   /* 必须强引用，否则回调前就被释放 */
+static PHPickerViewController *g_live_picker = nil;  /* 当前还挂着的选择器，重复点击时先收掉 */
 
 @implementation LzkjAlbumPicker
 
 - (void)picker:(PHPickerViewController *)picker
     didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [picker dismissViewControllerAnimated:YES completion:nil];
+    g_live_picker = nil;
+
     if (results.count == 0) {
         LOGF("用户取消了选择");
         return;
@@ -93,23 +112,42 @@ static LzkjAlbumPicker *g_picker = nil;   /* 必须强引用，否则回调前�
         LOGF("选中的不是视频文件");
         return;
     }
-    /* 回调返回后系统会删掉 url 指向的临时文件，所以必须先拷出来 */
+
+    /* 回调返回后系统会删掉 url 指向的临时文件，所以必须先拷出来。
+     * 换素材时先停旧线程：旧 reader 还攥着上一个文件，同名覆盖读出来是坏帧。 */
+    lzkj_album_stop();
+
     [ip loadFileRepresentationForTypeIdentifier:@"public.movie"
                               completionHandler:^(NSURL *url, NSError *err) {
         if (!url) {
             LOGF("取视频文件失败: %s", err.localizedDescription.UTF8String);
             return;
         }
-        NSString *dst = [NSTemporaryDirectory() stringByAppendingPathComponent:@"lzkj_album.mov"];
         NSFileManager *fm = [NSFileManager defaultManager];
+
+        char oldpath[1024];
+        snprintf(oldpath, sizeof(oldpath), "%s", g_cur_path);
+
+        int seq = ++g_pick_seq;
+        NSString *dst = [NSTemporaryDirectory()
+                            stringByAppendingPathComponent:
+                                [NSString stringWithFormat:@"lzkj_album_%d.mov", seq]];
         [fm removeItemAtPath:dst error:nil];
         NSError *cpErr = nil;
         if (![fm copyItemAtPath:url.path toPath:dst error:&cpErr]) {
             LOGF("拷贝视频失败: %s", cpErr.localizedDescription.UTF8String);
             return;
         }
-        LOGF("相册已选: %s", dst.lastPathComponent.UTF8String);
-        lzkj_album_play_path(dst.UTF8String);
+
+        LOGF("相册已选 #%d: %s", seq, dst.lastPathComponent.UTF8String);
+        if (!lzkj_album_play_path(dst.UTF8String)) {
+            LOGF("加载新素材失败 #%d", seq);
+            return;
+        }
+        /* 新素材起来之后再删上一个 */
+        if (oldpath[0] && strcmp(oldpath, dst.UTF8String) != 0) {
+            [fm removeItemAtPath:[NSString stringWithUTF8String:oldpath] error:nil];
+        }
     }];
 }
 
@@ -125,19 +163,39 @@ void lzkj_album_init(void) {
 
 int lzkj_album_pick(void) {
     lzkj_album_init();
-    UIViewController *top = lzkj_top_vc();
-    if (!top) { LOGF("找不到可用 VC，无法弹选择器"); return 0; }
 
-    PHPickerConfiguration *cfg = [[PHPickerConfiguration alloc] init];
-    cfg.filter = [PHPickerFilter videosFilter];
-    cfg.selectionLimit = 1;
-    PHPickerViewController *pk = [[PHPickerViewController alloc] initWithConfiguration:cfg];
-    pk.delegate = g_picker;
+    __block int ok = 0;
+    dispatch_block_t work = ^{
+        UIViewController *top = lzkj_top_vc();
+        if (!top) { LOGF("找不到可用 VC，无法弹选择器"); return; }
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [top presentViewController:pk animated:YES completion:nil];
-    });
-    return 1;
+        /* 上一次的选择器还没收干净 → 先收掉，否则这次 present 会静默失败 */
+        if (g_live_picker) {
+            PHPickerViewController *old = g_live_picker;
+            g_live_picker = nil;
+            [old dismissViewControllerAnimated:NO completion:nil];
+        }
+
+        /* 面板若已经 present 了别的东西，就在那层之上再 present，别把它关掉 */
+        UIViewController *host = top;
+        UIViewController *pv = top.presentedViewController;
+        if (pv && ![pv isKindOfClass:[PHPickerViewController class]]) {
+            host = pv;
+        }
+
+        PHPickerConfiguration *cfg = [[PHPickerConfiguration alloc] init];
+        cfg.filter = [PHPickerFilter videosFilter];
+        cfg.selectionLimit = 1;
+        PHPickerViewController *pk = [[PHPickerViewController alloc] initWithConfiguration:cfg];
+        pk.delegate = g_picker;
+        g_live_picker = pk;
+        [host presentViewController:pk animated:YES completion:nil];
+        ok = 1;
+    };
+
+    if ([NSThread isMainThread]) work();
+    else dispatch_sync(dispatch_get_main_queue(), work);
+    return ok;
 }
 
 #pragma mark - 解码线程
@@ -415,6 +473,7 @@ int lzkj_album_play_path(const char *path) {
     NSString *nm = p.lastPathComponent;
     snprintf(g_name, sizeof(g_name), "%s",
              nm.length ? nm.UTF8String : "本地素材");
+    snprintf(g_cur_path, sizeof(g_cur_path), "%s", path);
 
     pthread_t t;
     pthread_create(&t, NULL, album_video_thread, NULL);
@@ -448,12 +507,14 @@ void lzkj_album_toggle(void) {
 
 void lzkj_album_restart(void) {
     if (!atomic_load(&g_active)) return;
-    /* 最简单可靠的重头播放：用原路径重新加载一遍 */
-    char path[1024];
-    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"lzkj_album.mov"];
-    snprintf(path, sizeof(path), "%s", tmp.UTF8String);
-    if ([[NSFileManager defaultManager] fileExistsAtPath:tmp]) {
-        lzkj_album_play_path(path);
+    /* 最简单可靠的重头播放：用当前素材路径重新加载一遍。
+     * 注意不能硬编码文件名 —— 换过素材之后路径已经变了。 */
+    if (g_cur_path[0] &&
+        [[NSFileManager defaultManager] fileExistsAtPath:
+            [NSString stringWithUTF8String:g_cur_path]]) {
+        lzkj_album_play_path(g_cur_path);
+    } else {
+        LOGF("重头播放失败：当前素材路径无效");
     }
 }
 
