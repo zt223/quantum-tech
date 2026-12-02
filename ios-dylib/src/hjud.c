@@ -44,3 +44,34 @@ int hjud_parse(const uint8_t *data, size_t len, hjud_frame_t *out, size_t *consu
     *consumed        = HJUD_HEADER_BYTES + pl;
     return 0;
 }
+
+static inline void put16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v;
+}
+static inline void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+static inline void put64(uint8_t *p, uint64_t v) {
+    p[0] = (uint8_t)(v >> 56); p[1] = (uint8_t)(v >> 48);
+    p[2] = (uint8_t)(v >> 40); p[3] = (uint8_t)(v >> 32);
+    p[4] = (uint8_t)(v >> 24); p[5] = (uint8_t)(v >> 16);
+    p[6] = (uint8_t)(v >> 8);  p[7] = (uint8_t)v;
+}
+
+size_t hjud_build(uint8_t *out, size_t cap, hjud_type_t type, uint16_t flags,
+                  uint32_t generation, uint32_t sequence, uint64_t pts_us,
+                  const uint8_t *payload, size_t payload_len) {
+    if (!out || cap < HJUD_HEADER_BYTES + payload_len) return 0;
+    memcpy(out, "HJUD", 4);
+    out[4] = 1;
+    out[5] = (uint8_t)type;
+    put16(out + 6, flags);
+    put32(out + 8, generation);
+    put32(out + 12, sequence);
+    put64(out + 16, pts_us);
+    put32(out + 24, (uint32_t)payload_len);
+    put32(out + 28, 0);
+    if (payload_len && payload) memcpy(out + HJUD_HEADER_BYTES, payload, payload_len);
+    return HJUD_HEADER_BYTES + payload_len;
+}
