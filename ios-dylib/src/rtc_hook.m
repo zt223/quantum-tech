@@ -85,6 +85,46 @@ static NSMutableArray *g_knownDelegates = nil;
 static NSMutableDictionary *g_origImpTable = nil;
 
 /* ============================================================
+ * 把相机原始帧的附件（核心是相机内参）复制到我们造出来的帧上
+ * ------------------------------------------------------------
+ * v29 崩溃根因（崩溃栈已确认）：
+ *   CFRelease.cold.1 ← CFRelease ← AwemeCore ← lzkj_forwarded_didOutput
+ *   asi: "*** CFRelease() called with NULL ***"  → EXC_BREAKPOINT/SIGTRAP
+ *
+ * veSDK 在 didOutput 里读相机内参（CameraIntrinsicMatrix）后直接 CFRelease，
+ * 不做 NULL 判断。我们的帧是 CMSampleBufferCreateForImageBuffer 凭空造的，
+ * 没有那份附件 → 拿到 NULL → CFRelease(NULL) → CoreFoundation 断言 → 杀进程。
+ * 相机真实帧上有这个附件，所以透传从不崩。
+ * ============================================================ */
+static void lzkj_attach_copy_cb(const void *key, const void *value, void *ctx) {
+    CMSampleBufferRef dst = (CMSampleBufferRef)ctx;
+    if (!key || !value || !dst) return;
+    CMSetAttachment(dst, (CFStringRef)key, (CFTypeRef)value, kCMAttachmentMode_ShouldPropagate);
+}
+
+static void lzkj_inherit_camera_attachments(CMSampleBufferRef src, CMSampleBufferRef dst) {
+    if (!src || !dst) return;
+
+    /* 1) sample 级附件整份抄过来（相机内参通常就在这里） */
+    CFArrayRef sa = CMSampleBufferGetSampleAttachmentsArray(src, false);
+    if (sa && CFArrayGetCount(sa) > 0) {
+        CFDictionaryRef sd = (CFDictionaryRef)CFArrayGetValueAtIndex(sa, 0);
+        if (sd) CFDictionaryApplyFunction(sd, lzkj_attach_copy_cb, dst);
+    }
+
+    /* 2) 显式补相机内参：veSDK 必读，缺了就是 CFRelease(NULL) */
+    CFStringRef keys[1] = { kCMSampleAttachmentKey_CameraIntrinsicMatrix };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        CFTypeRef v = CMGetAttachment(src, keys[i], NULL);
+        if (v) CMSetAttachment(dst, keys[i], v, kCMAttachmentMode_ShouldPropagate);
+    }
+
+    /* 3) 立即显示，别让下游按相机时间戳排队导致延迟堆积 */
+    CMSetAttachment(dst, kCMSampleAttachmentKey_DisplayImmediately,
+                    kCFBooleanTrue, kCMAttachmentMode_ShouldPropagate);
+}
+
+/* ============================================================
  * lzkj_forwarded_didOutput —— 抄 VCamForwardedVideoDelegate.didOutput
  * ============================================================ */
 static void lzkj_forwarded_didOutput(id self, SEL _cmd,
@@ -257,7 +297,19 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
             }
         }
 
-        if (s_usbFmt) {
+        /* v30：优先沿用相机那一帧自己的格式描述。
+         * 尺寸/像素格式匹配时，下游拿到的是它自己配置的那套描述，
+         * 不会有任何"外来格式"的差异；不匹配才回退到自建描述。 */
+        CMFormatDescriptionRef fmtUse = NULL;
+        if (sampleBuffer) {
+            CMFormatDescriptionRef camFmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+            if (camFmt && CMVideoFormatDescriptionMatchesImageBuffer(camFmt, usbPx)) {
+                fmtUse = camFmt;
+            }
+        }
+        if (!fmtUse) fmtUse = s_usbFmt;
+
+        if (fmtUse) {
             CMSampleTimingInfo timing = {
                 .duration = CMTimeMake(1, 30),
                 .presentationTimeStamp = sampleBuffer
@@ -267,16 +319,20 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
             };
             CMSampleBufferRef newSB = NULL;
             OSStatus s = CMSampleBufferCreateForImageBuffer(
-                kCFAllocatorDefault, usbPx, true, NULL, NULL, s_usbFmt, &timing, &newSB);
+                kCFAllocatorDefault, usbPx, true, NULL, NULL, fmtUse, &timing, &newSB);
 
             if (s == noErr && newSB != NULL) {
+                /* 关键：继承相机帧的附件（相机内参等），否则 veSDK CFRelease(NULL) 崩 */
+                lzkj_inherit_camera_attachments(sampleBuffer, newSB);
+
                 typedef void (*DidOutputFn)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *);
                 ((DidOutputFn)state->originalDidOutputIMP)(self, _cmd, output, newSB, connection);
 
                 ++g_replaced;
                 if (g_replaced == 1 || (g_replaced % 100) == 0) {
-                    os_log(OS_LOG_DEFAULT, "[lzkj][v28] ✅ 替换 USB 帧 #%ld %zux%zu mem=%.0fMB",
-                           g_replaced, w, h, lzkj_resident_mb());
+                    os_log(OS_LOG_DEFAULT, "[lzkj][v30] ✅ 替换 USB 帧 #%ld %zux%zu 相机fmt=%d mem=%.0fMB",
+                           g_replaced, w, h, sampleBuffer && fmtUse == CMSampleBufferGetFormatDescription(sampleBuffer),
+                           lzkj_resident_mb());
                 }
 
                 CFRelease(newSB);
@@ -287,7 +343,7 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
             /* newSB 创建失败 → 落回透传（限流打日志，避免刷爆） */
             g_repl_err++;
             if (g_repl_err <= 5 || (g_repl_err % 30) == 0) {
-                os_log(OS_LOG_DEFAULT, "[lzkj][v28] ⚠️ CMSampleBufferCreate err=%d (err#%ld)",
+                os_log(OS_LOG_DEFAULT, "[lzkj][v30] ⚠️ CMSampleBufferCreate err=%d (err#%ld)",
                        (int)s, g_repl_err);
             }
             if (newSB) CFRelease(newSB);
