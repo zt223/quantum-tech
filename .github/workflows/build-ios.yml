@@ -2,6 +2,11 @@ name: Build iOS VCam Dylib
 
 on:
   workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - 'ios-dylib/**'
+      - '.github/workflows/build-ios.yml'
 
 env:
   LIBNAME: VCamLocalVideoV2_13_stream_base
