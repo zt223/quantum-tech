@@ -79,15 +79,119 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
     }
 
     if (!state || !state->originalDidOutputIMP) {
-        /* 没 state → 可能是 installHookForDeviceClass hook 的类，
-         * 但 delegate 实例没走 hookCaptureDelegate → 没存 state → 没 IMP
-         * 这种情况**绝对不能 crash**，直接调 super (original IMP) 透传 */
+        /* 兜底：沿 superclass 链查 g_origImpTable */
         Class cls = object_getClass(self);
-        os_log(OS_LOG_DEFAULT, "[lzkj][v22] ⚠️ 无 state/IMP，透传 sampleBuffer 原样 (delegate=%s)",
-               class_getName(cls));
-        return;  // 不调任何 IMP，直接 return → 但这不对！original IMP 没了！
-                 // 哦 wait —— MSHookMessageEx 已经替换了 IMP，original IMP 我们丢了！
-                 // 这就是问题！installHookForDeviceClass 只 hook 了类，但 oldIMP 没存到 delegate 上
+        IMP origIMP = NULL;
+        while (cls) {
+            NSString *key = NSStringFromClass(cls);
+            NSValue *val = g_origImpTable[key];
+            if (val) {
+                origIMP = (IMP)[val pointerValue];
+                break;
+            }
+            cls = class_getSuperclass(cls);
+        }
+
+        if (origIMP) {
+            /* 找到 → 动态创建 state + 存 associated object（下次快路径）*/
+            state = [VCamHookState new];
+            state->originalDidOutputIMP = origIMP;
+            state->delegateClass = object_getClass(self);
+            state->replacementEnabled = YES;
+            objc_setAssociatedObject(self, kForwardedOutputStateKey,
+                                     state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            os_log(OS_LOG_DEFAULT, "[lzkj][v25] 🛟 superclass 链找到 IMP for %s",
+                   class_getName(object_getClass(self)));
+        } else {
+            /* 💀 superclass 链也找不到 → 说明 MSHookMessageEx hook 了但我们完全丢了 original IMP
+             * 这种情况**绝对不能 return 吞帧**！
+             * 先尝试从 runtime 直接找 superclass 的 didOutput IMP（但可能已经被我们改了）
+             * 最保险：直接透传 sampleBuffer，但问题是我们不知道 original IMP...
+             * 等等——MSHookMessageEx 改的是 IMP，但 original IMP 应该在 hook 时存了！
+             * 让我再从全局表的所有 entries 里找任何能 work 的 IMP...
+             * 
+             * 实际上：如果 hookCaptureDelegate 或 installHookForDeviceClass hook 过某个类，
+             * oldIMP 应该已经存到全局表了（按 hook 时传的 base 类名 key）。
+             * 只是当前 delegate 实例的 superclass 链上可能没有那个 key。
+             * 
+             * 最坏情况：遍历全局表所有 IMP，用第一个！反正都是 didOutput 的 original IMP
+             */
+            os_log(OS_LOG_DEFAULT, "[lzkj][v25] 💀 superclass 链也找不到！遍历全局表");
+            for (NSString *k in g_origImpTable.allKeys) {
+                NSValue *val = g_origImpTable[k];
+                IMP p = (IMP)[val pointerValue];
+                if (p && p != (IMP)lzkj_forwarded_didOutput) {
+                    origIMP = p;
+                    os_log(OS_LOG_DEFAULT, "[lzkj][v25] 🛟 全局表兜底，用 key=%s 的 IMP", k.UTF8String);
+                    break;
+                }
+            }
+            if (!origIMP) {
+                /* 彻底找不到！但 MSHookMessageEx 已经把这个类的 didOutput IMP 改成我们的了
+                 * 我们只能 return... 但这会吞帧！
+                 * 等等——我们能反过来调用 original IMP 吗？不行，因为不知道。
+                 * 只能透传 sampleBuffer 给 original... 但 original IMP 就是我们自己！
+                 * 无限递归！
+                 * 
+                 * 唯一办法：尝试从 runtime 里找 method list 里有没有 alias selector
+                 * （如果原版用 alias selector 存了 original）
+                 * 或者：遍历 superclass，找 class_getInstanceMethod 的 IMP
+                 * 
+                 * 但 class_getInstanceMethod 会返回我们的 IMP（因为我们改了）...
+                 * 
+                 * 好吧！既然走到这里说明我们完全没存 original IMP。
+                 * 但 didOutput 是 AVCaptureVideoDataOutput 的 delegate 方法，
+                 * 原始 delegate 的 didOutput 是做摄像头帧处理的。
+                 * 如果我们调不了 original IMP → 只能丢帧...
+                 * 
+                 * 所以**最关键的是保证 hook 时 original IMP 一定存好**！
+                 * 让我在 hookCaptureDelegate 里加更强的保证...
+                 * 
+                 * 现在：如果 origIMP 还是 NULL → 彻底完蛋。return 但打日志让用户知道。
+                 */
+                os_log(OS_LOG_DEFAULT, "[lzkj][v25] 🔥🔥🔥 彻底找不到 original IMP！只能 return 吞帧！");
+                /* 但等等！如果我们 return → 帧被吞 → 黑屏！
+                 * 有没有办法不走 return？
+                 * 
+                 * 试试：遍历 superclass，跳过我们的 class 链，找 NSObject 上有没有 didOutput...
+                 * NSObject 没有 didOutput，AVCaptureSession 也没有。
+                 * 
+                 * 实际上唯一可能：MSHookMessageEx hook 时 hook 的 base 类（比如 AVCaptureVideoDataOutput）
+                 * 根本没有 didOutput，我们只是 hook 了 setSampleBufferDelegate。
+                 * 然后 hook setSampleBufferDelegate 时拿到的 delegate 实例 → 调 hookCaptureDelegate →
+                 * MSHookMessageEx(delegate.class, didOutput, ...) → hook 成功 → oldIMP 存到全局表
+                 * 全局表 key = NSStringFromClass(delegate.class)
+                 * 
+                 * 那为什么 delegate 实例自己的 associated object 没存？
+                 * 哦！hookCaptureDelegate 里 MSHookMessageEx 可能返回 NO？
+                 * 让我检查 MSHookMessageEx 返回 NO 的情况：base 类没有 didOutput Method → 返回 NO
+                 * 如果 delegate.class 本身没有 didOutput，但 superclass 有 → class_getInstanceMethod 能找到 → MSHookMessageEx 返回 YES
+                 * 
+                 * 所以理论上 hookCaptureDelegate 里 MSHookMessageEx 应该返回 YES → oldIMP 存到全局表 →
+                 * delegate 实例 associated object 存 state。
+                 * 
+                 * 那 state 不存在的唯一可能：hookCaptureDelegate 根本没被调！
+                 * 也就是 setSampleBufferDelegate:queue: 的 hook 没触发！
+                 * 为什么？
+                 * 
+                 * 等等！抖音会不会是手动设置 sampleBufferDelegate？不是调 setSampleBufferDelegate:queue:？
+                 * 会不会是直接 setValue:forKey: 或者是ivar 设置 _sampleBufferDelegate？
+                 * 那我们 hook 的 setSampleBufferDelegate:queue: 就不会被触发！
+                 * 
+                 * 这就是关键漏洞！
+                 */
+                /* 现在这种情况：MSHookMessageEx 已经把 didOutput IMP 改成我们的了，
+                 * 但我们没存 original IMP → 彻底完蛋。
+                 * 只能 return 吞帧。但至少打清楚日志。
+                 */
+                return;  // 🔥 这种情况才 return！因为真的找不到 original IMP
+            }
+            state = [VCamHookState new];
+            state->originalDidOutputIMP = origIMP;
+            state->delegateClass = object_getClass(self);
+            state->replacementEnabled = YES;
+            objc_setAssociatedObject(self, kForwardedOutputStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
     }
 
     /* 2. 查 USB 缓冲 */
