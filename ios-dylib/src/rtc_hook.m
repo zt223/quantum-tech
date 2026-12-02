@@ -63,7 +63,7 @@ static void lzkj_forwarded_didOutput(id self, SEL _cmd,
                                       AVCaptureConnection *connection) {
 
     /* 1. 从 associated object 拿 state —— 抄四海 */
-    LZKJForwardedOutputState *state = (LZKJForwardedOutputState *)objc_getAssociatedObject(self, kForwardedOutputStateKey);
+    LZKJForwardedOutputState *state = (__bridge LZKJForwardedOutputState *)objc_getAssociatedObject(self, kForwardedOutputStateKey);
     if (!state) {
         /* fallback：从全局表按类名找 IMP */
         Class cls = object_getClass(self);
@@ -136,7 +136,7 @@ static void hookCaptureDelegate(id delegate) {
     SEL didOutputSel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
 
     /* 防重复 */
-    LZKJForwardedOutputState *exist = (LZKJForwardedOutputState *)objc_getAssociatedObject(delegate, kForwardedOutputStateKey);
+    LZKJForwardedOutputState *exist = (__bridge LZKJForwardedOutputState *)objc_getAssociatedObject(delegate, kForwardedOutputStateKey);
     if (exist && exist->originalDidOutputIMP) {
         return;
     }
