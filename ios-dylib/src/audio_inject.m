@@ -27,6 +27,7 @@
 #include <string.h>
 #include <time.h>
 #include <dlfcn.h>
+#include <math.h>
 #include "substrate.h"
 #include "mini_fishhook.h"
 #include "audio_inject.h"
@@ -42,6 +43,11 @@ static atomic_ullong g_tail;             /* 累计读出帧数 */
 static atomic_int    g_enabled;          /* 1=USB 声音 0=真麦克风 */
 static atomic_long   g_packets, g_frames_in, g_frames_out, g_underrun, g_overflow;
 static atomic_int    g_tap_calls, g_cap_seen, g_engine_starts;
+static atomic_int    g_mode;             /* LZKJ_AUDIO_MODE_* */
+static atomic_int    g_duck_pct = 10;    /* 闪避时素材音量百分比 */
+static atomic_int    g_duck_gain_pct = 100; /* 当前实际素材增益（面板显示用） */
+static atomic_int    g_mute;             /* 1 = 素材静音（麦克风不受影响） */
+static float         g_duck_env = 1.0f;  /* 闪避增益包络（音频线程单线程访问） */
 
 /* AudioUnit 路径统计 */
 static atomic_long   g_au_calls, g_au_input, g_au_filled;
@@ -118,9 +124,20 @@ static int lzkj_render_frames(int n, double step) {
     return 1;
 }
 
-/* 把 g_tmpL/R 写进交织或非交织的裸缓冲（float32 / int16 都支持） */
+static inline float clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+static inline int16_t clamp16(int32_t v) {
+    return (int16_t)(v < -32768 ? -32768 : (v > 32767 ? 32767 : v));
+}
+
+/* 把 g_tmpL/R 写进交织或非交织的裸缓冲（float32 / int16 都支持）。
+ *
+ * gain : 素材音量（混合模式下被闪避压低）
+ * mix  : 0 = 覆盖原缓冲（仅素材）；1 = 与原缓冲相加（素材 + 真麦克风）
+ *        相加时先测能量再写，所以调用方必须在写之前测麦克风 RMS。 */
 static void lzkj_write_raw(void *data, int frames, UInt32 ch, int isFloat, UInt32 bits,
-                           int nonInterleaved, int bufIndex) {
+                           int nonInterleaved, int bufIndex, float gain, int mix) {
     if (!data || frames <= 0) return;
 
     /* bufIndex: >=0 交织/多 buffer 下标；-1 表示"非交织但只有一路"→ 用 (L+R)/2 */
@@ -130,39 +147,96 @@ static void lzkj_write_raw(void *data, int frames, UInt32 ch, int isFloat, UInt3
     if (isFloat) {
         float *d = (float *)data;
         for (int i = 0; i < frames; i++) {
-            float l = g_tmpL[i];
-            float r = g_tmpR[i];
+            float l = g_tmpL[i] * gain;
+            float r = g_tmpR[i] * gain;
             float m = (l + r) * 0.5f;
             float v = useMono ? m : (useRight ? r : l);
 
             if (nonInterleaved || ch <= 1) {
-                d[i] = v;
+                d[i] = mix ? clampf(d[i] + v, -1.0f, 1.0f) : v;
             } else {
                 float *p = d + (size_t)i * ch;
-                p[0] = l;
-                if (ch > 1) p[1] = r;
-                for (UInt32 c = 2; c < ch; c++) p[c] = m;
+                p[0] = mix ? clampf(p[0] + l, -1.0f, 1.0f) : l;
+                if (ch > 1) p[1] = mix ? clampf(p[1] + r, -1.0f, 1.0f) : r;
+                for (UInt32 c = 2; c < ch; c++) p[c] = mix ? clampf(p[c] + m, -1.0f, 1.0f) : m;
             }
         }
     } else if (bits == 16) {
         int16_t *d = (int16_t *)data;
         for (int i = 0; i < frames; i++) {
-            int16_t l = (int16_t)(g_tmpL[i] * 32767.0f);
-            int16_t r = (int16_t)(g_tmpR[i] * 32767.0f);
-            int16_t m = (int16_t)((g_tmpL[i] + g_tmpR[i]) * 0.5f * 32767.0f);
-            int16_t v = useMono ? m : (useRight ? r : l);
+            int32_t l = (int32_t)(g_tmpL[i] * gain * 32767.0f);
+            int32_t r = (int32_t)(g_tmpR[i] * gain * 32767.0f);
+            int32_t m = (l + r) / 2;
+            int32_t v = useMono ? m : (useRight ? r : l);
 
             if (nonInterleaved || ch <= 1) {
-                d[i] = v;
+                d[i] = clamp16(mix ? (int32_t)d[i] + v : v);
             } else {
                 int16_t *p = d + (size_t)i * ch;
-                p[0] = l;
-                if (ch > 1) p[1] = r;
-                for (UInt32 c = 2; c < ch; c++) p[c] = m;
+                p[0] = clamp16(mix ? (int32_t)p[0] + l : l);
+                if (ch > 1) p[1] = clamp16(mix ? (int32_t)p[1] + r : r);
+                for (UInt32 c = 2; c < ch; c++) p[c] = clamp16(mix ? (int32_t)p[c] + m : m);
             }
         }
     }
     /* 其他位深（24/32 整数）罕见，直接不碰，保留真麦 */
+}
+
+/* ---------------- 人声闪避（ducking） ---------------- */
+
+/* 测麦克风 RMS（0..1）。必须在写素材**之前**调用，写完数据就被混进去了。 */
+static float lzkj_measure_rms(const AudioBufferList *ioData, UInt32 frames,
+                              int isFloat, UInt32 bits) {
+    (void)frames;
+    double sum = 0.0;
+    size_t cnt = 0;
+
+    for (UInt32 bi = 0; bi < ioData->mNumberBuffers; bi++) {
+        const AudioBuffer *ab = &ioData->mBuffers[bi];
+        if (!ab->mData || ab->mDataByteSize == 0) continue;
+
+        if (isFloat) {
+            const float *p = (const float *)ab->mData;
+            size_t n = ab->mDataByteSize / sizeof(float);
+            for (size_t i = 0; i < n; i++) {
+                double v = p[i];
+                sum += v * v;
+            }
+            cnt += n;
+        } else if (bits == 16) {
+            const int16_t *p = (const int16_t *)ab->mData;
+            size_t n = ab->mDataByteSize / sizeof(int16_t);
+            for (size_t i = 0; i < n; i++) {
+                double v = p[i] / 32768.0;
+                sum += v * v;
+            }
+            cnt += n;
+        }
+    }
+    if (cnt == 0) return 0.0f;
+    return (float)sqrt(sum / (double)cnt);
+}
+
+/* 闪避增益包络。
+ *   有人说话 → 素材压到 duck_pct%
+ *   没人说话 → 素材回到 100%
+ * attack 快（~30ms 压下去，不能让人声和素材打架），release 慢（~300ms 回涨，避免抽气感）。 */
+#define DUCK_THRESHOLD  0.012f   /* ≈ -38 dBFS，低于此视为环境噪底 */
+#define DUCK_ATTACK     0.35f
+#define DUCK_RELEASE    0.03f
+
+static float lzkj_duck_gain(float mic_rms, int duck_pct) {
+    float floor_g = (float)duck_pct / 100.0f;
+    if (floor_g < 0.0f) floor_g = 0.0f;
+    if (floor_g > 1.0f) floor_g = 1.0f;
+
+    float target = (mic_rms > DUCK_THRESHOLD) ? floor_g : 1.0f;
+    float k = (target < g_duck_env) ? DUCK_ATTACK : DUCK_RELEASE;
+    g_duck_env += (target - g_duck_env) * k;
+
+    if (g_duck_env < floor_g) g_duck_env = floor_g;
+    if (g_duck_env > 1.0f)   g_duck_env = 1.0f;
+    return g_duck_env;
 }
 
 /* ---------------- 路径 1：AVAudioEngine tap ---------------- */
@@ -192,25 +266,25 @@ static int lzkj_fill_pcm_buffer(AVAudioPCMBuffer *buf) {
 
     if (f0) {
         if (interleaved) {
-            lzkj_write_raw(f0, (int)n, ch, 1, 32, 0, 0);
+            lzkj_write_raw(f0, (int)n, ch, 1, 32, 0, 0, 1.0f, 0);
         } else {
-            lzkj_write_raw(f0, (int)n, 1, 1, 32, 1, 0);
+            lzkj_write_raw(f0, (int)n, 1, 1, 32, 1, 0, 1.0f, 0);
             if (ch > 1 && buf.floatChannelData[1]) {
-                lzkj_write_raw(buf.floatChannelData[1], (int)n, 1, 1, 32, 1, 1);
+                lzkj_write_raw(buf.floatChannelData[1], (int)n, 1, 1, 32, 1, 1, 1.0f, 0);
             }
             for (unsigned c = 2; c < ch; c++) {
                 if (buf.floatChannelData[c]) {
-                    lzkj_write_raw(buf.floatChannelData[c], (int)n, 1, 1, 32, 1, 0);
+                    lzkj_write_raw(buf.floatChannelData[c], (int)n, 1, 1, 32, 1, 0, 1.0f, 0);
                 }
             }
         }
     } else if (s0) {
         if (interleaved) {
-            lzkj_write_raw(s0, (int)n, ch, 0, 16, 0, 0);
+            lzkj_write_raw(s0, (int)n, ch, 0, 16, 0, 0, 1.0f, 0);
         } else {
-            lzkj_write_raw(s0, (int)n, 1, 0, 16, 1, 0);
+            lzkj_write_raw(s0, (int)n, 1, 0, 16, 1, 0, 1.0f, 0);
             if (ch > 1 && buf.int16ChannelData[1]) {
-                lzkj_write_raw(buf.int16ChannelData[1], (int)n, 1, 0, 16, 1, 1);
+                lzkj_write_raw(buf.int16ChannelData[1], (int)n, 1, 0, 16, 1, 1, 1.0f, 0);
             }
         }
     } else {
@@ -274,6 +348,12 @@ static OSStatus lzkj_repl_AURender(AudioUnit unit, AudioUnitRenderActionFlags *i
     if (st != noErr || !ioData || frames == 0 || ioData->mNumberBuffers == 0) return st;
     if (bus == 0) return st;   /* element 0 是播放输出，绝不碰 */
 
+    /* 三档模式：
+     *   MIC  —— 仅手机麦克风，一点不碰
+     *   SRC  —— 仅素材原声，覆盖
+     *   MIX  —— 素材 + 麦克风，按人声闪避 */
+    int mode = atomic_load_explicit(&g_mode, memory_order_relaxed);
+    if (mode == LZKJ_AUDIO_MODE_MIC) return st;
     if (!atomic_load_explicit(&g_enabled, memory_order_relaxed)) return st;
 
     /* 取采集格式：先查 element 的 Output scope（用户侧实际拿到的格式） */
@@ -335,6 +415,16 @@ static OSStatus lzkj_repl_AURender(AudioUnit unit, AudioUnitRenderActionFlags *i
     double step = (double)SRC_RATE / asbd.mSampleRate;
     if (!lzkj_render_frames((int)frames, step)) return st;   /* 断流 → 保留真麦 */
 
+    /* 混合模式：此刻 ioData 还是干净的麦克风数据，先测能量再写 */
+    int   mix  = (mode == LZKJ_AUDIO_MODE_MIX);
+    float gain = atomic_load_explicit(&g_mute, memory_order_relaxed) ? 0.0f : 1.0f;
+    if (mix) {
+        float rms = lzkj_measure_rms(ioData, frames, isFloat, bits);
+        gain = lzkj_duck_gain(rms, atomic_load_explicit(&g_duck_pct, memory_order_relaxed));
+        if (atomic_load_explicit(&g_mute, memory_order_relaxed)) gain = 0.0f;
+        atomic_store(&g_duck_gain_pct, (int)(gain * 100.0f));
+    }
+
     size_t bytesPerSample = bits / 8;
     int wrote = 0;
 
@@ -347,7 +437,7 @@ static OSStatus lzkj_repl_AURender(AudioUnit unit, AudioUnitRenderActionFlags *i
         if (need > ab->mDataByteSize) continue;   /* 容量不符，宁可不写 */
 
         int idx = (nonInter && ioData->mNumberBuffers == 1) ? -1 : (int)bi;
-        lzkj_write_raw(ab->mData, (int)frames, ch, isFloat, bits, nonInter, idx);
+        lzkj_write_raw(ab->mData, (int)frames, ch, isFloat, bits, nonInter, idx, gain, mix);
         wrote = 1;
     }
 
@@ -397,6 +487,7 @@ void lzkj_audio_init(void) {
     done = 1;
 
     atomic_store(&g_enabled, 1);   /* 默认：有 USB 声音就用，没有自动回落真麦 */
+    atomic_store(&g_mode, LZKJ_AUDIO_MODE_SRC);
 
     /* 1) AudioUnitRender —— 直播主路径 */
     g_orig_AURender = (AURenderFn)dlsym(RTLD_DEFAULT, "AudioUnitRender");
@@ -435,8 +526,39 @@ void lzkj_audio_init(void) {
 }
 
 void lzkj_audio_set_enabled(int on) {
-    atomic_store(&g_enabled, on ? 1 : 0);
-    os_log(OS_LOG_DEFAULT, "[lzkj][panel] 声音来源 → %{public}s", on ? "USB（素材）" : "真麦克风");
+    lzkj_audio_set_mode(on ? LZKJ_AUDIO_MODE_SRC : LZKJ_AUDIO_MODE_MIC);
+}
+
+void lzkj_audio_set_mode(int mode) {
+    if (mode < LZKJ_AUDIO_MODE_MIC || mode > LZKJ_AUDIO_MODE_MIX) mode = LZKJ_AUDIO_MODE_SRC;
+    atomic_store(&g_mode, mode);
+    atomic_store(&g_enabled, mode != LZKJ_AUDIO_MODE_MIC ? 1 : 0);
+    g_duck_env = 1.0f;   /* 切模式时重置包络，避免残留增益 */
+    os_log(OS_LOG_DEFAULT, "[lzkj][audio] 声音模式 → %s",
+           mode == LZKJ_AUDIO_MODE_MIC ? "仅麦克风"
+         : mode == LZKJ_AUDIO_MODE_SRC ? "仅素材原声" : "素材+麦克风(闪避)");
+}
+
+int lzkj_audio_get_mode(void) {
+    return atomic_load(&g_mode);
+}
+
+void lzkj_audio_set_duck_pct(int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    atomic_store(&g_duck_pct, pct);
+}
+
+int lzkj_audio_get_duck_pct(void) {
+    return atomic_load(&g_duck_pct);
+}
+
+void lzkj_audio_set_mute(int on) {
+    atomic_store(&g_mute, on ? 1 : 0);
+}
+
+int lzkj_audio_get_mute(void) {
+    return atomic_load(&g_mute);
 }
 
 int lzkj_audio_get_enabled(void) { return atomic_load(&g_enabled); }
@@ -450,6 +572,10 @@ void lzkj_audio_get_stats(lzkj_audio_stats_t *out) {
     out->underrun       = (uint64_t)atomic_load(&g_underrun);
     out->overflow       = (uint64_t)atomic_load(&g_overflow);
     out->enabled        = atomic_load(&g_enabled);
+    out->mode           = atomic_load(&g_mode);
+    out->duck_pct       = atomic_load(&g_duck_pct);
+    out->duck_gain_pct  = atomic_load(&g_duck_gain_pct);
+    out->mute           = atomic_load(&g_mute);
     out->tap_hooked     = g_tap_hooked;
     out->tap_calls      = atomic_load(&g_tap_calls);
     out->cap_audio_seen = atomic_load(&g_cap_seen);

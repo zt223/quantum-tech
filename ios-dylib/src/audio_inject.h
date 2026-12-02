@@ -25,7 +25,23 @@ void lzkj_audio_init(void);
 /* USB 收到的 48kHz 双声道 S16LE PCM（10ms=19200 字节）写入环形缓冲 */
 void lzkj_audio_push(const uint8_t *pcm, size_t len);
 
-/* 面板开关：1=USB 声音，0=真麦克风 */
+/* 三档声音模式（对应四海「本地视频声音」页的三个选项） */
+#define LZKJ_AUDIO_MODE_MIC  0   /* 仅手机麦克风：完全不碰采集数据 */
+#define LZKJ_AUDIO_MODE_SRC  1   /* 仅素材原声：用素材 PCM 覆盖 */
+#define LZKJ_AUDIO_MODE_MIX  2   /* 素材 + 麦克风：相加，人声出现时素材自动闪避 */
+
+void lzkj_audio_set_mode(int mode);
+int  lzkj_audio_get_mode(void);
+
+/* 人声闪避：说话时素材音量降到 pct%（默认 10），仅 MIX 模式生效 */
+void lzkj_audio_set_duck_pct(int pct);
+int  lzkj_audio_get_duck_pct(void);
+
+/* 素材静音（只静素材，麦克风不受影响；与「仅麦克风」模式不同） */
+void lzkj_audio_set_mute(int on);
+int  lzkj_audio_get_mute(void);
+
+/* 兼容旧接口：等价于 set_mode(on ? SRC : MIC) */
 void lzkj_audio_set_enabled(int on);
 int  lzkj_audio_get_enabled(void);
 
@@ -43,6 +59,10 @@ typedef struct {
     uint64_t overflow;     /* 环形缓冲溢出（丢旧数据）次数 */
 
     int enabled;
+    int mode;              /* LZKJ_AUDIO_MODE_* */
+    int duck_pct;          /* 闪避目标音量百分比 */
+    int duck_gain_pct;     /* 当前实际素材增益（实时，能看到闪避在动） */
+    int mute;              /* 素材静音 */
     int tap_hooked;        /* installTapOnBus 是否 hook 成功 */
     int tap_calls;         /* 抖音装 tap 的次数 */
     int cap_audio_seen;    /* AVCaptureAudioDataOutput 走到的次数（诊断） */

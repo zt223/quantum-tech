@@ -153,6 +153,18 @@ static int lzkj_fmt_compatible(OSType a, OSType b) {
  *
  * v32：素材分辨率不再有任何限制。任意尺寸/任意比例都能写进相机 buffer，
  *      等比缩放 + 居中黑边，不变形。同尺寸时走整行 memcpy 快路径。 */
+/* 显示模式 / 镜像：面板可切换，作用在「素材帧 → 相机 buffer」这一步。
+ *   fill  = 0 完整（等比缩放 + 黑边，绝不裁切）
+ *   fill  = 1 填充（等比放大铺满，超出部分裁掉）
+ *   mirror= 1 水平镜像 */
+static volatile int g_fill_mode = 0;
+static volatile int g_mirror_h  = 0;
+
+void lzkj_set_fill_mode(int on) { g_fill_mode = on ? 1 : 0; }
+int  lzkj_get_fill_mode(void)   { return g_fill_mode; }
+void lzkj_set_mirror(int on)    { g_mirror_h = on ? 1 : 0; }
+int  lzkj_get_mirror(void)      { return g_mirror_h; }
+
 static void lzkj_blit_plane_fit(const uint8_t *sp, size_t srow,
                                 uint8_t *dp, size_t drow,
                                 size_t sw, size_t sh,
@@ -162,43 +174,60 @@ static void lzkj_blit_plane_fit(const uint8_t *sp, size_t srow,
 
     memset(dp, fill, drow * dh);
 
+    const int cover  = g_fill_mode;
+    const int flip   = g_mirror_h;
+
     size_t newW, newH;
-    if ((uint64_t)sw * dh >= (uint64_t)sh * dw) {   /* 源更宽 → 以宽为准 */
-        newW = dw;
-        newH = (size_t)((uint64_t)sh * dw / sw);
-    } else {                                        /* 源更高 → 以高为准 */
-        newH = dh;
-        newW = (size_t)((uint64_t)sw * dh / sh);
+    const int srcWider = ((uint64_t)sw * dh >= (uint64_t)sh * dw);
+    if (cover) {
+        /* 填充：取较大的缩放比，必然有一边超出目标 */
+        if (srcWider) { newH = dh; newW = (size_t)((uint64_t)sw * dh / sh); }
+        else          { newW = dw; newH = (size_t)((uint64_t)sh * dw / sw); }
+    } else {
+        /* 完整：取较小的缩放比，必然有一边留黑边 */
+        if (srcWider) { newW = dw; newH = (size_t)((uint64_t)sh * dw / sw); }
+        else          { newH = dh; newW = (size_t)((uint64_t)sw * dh / sh); }
     }
-    if (newW > dw) newW = dw;
-    if (newH > dh) newH = dh;
     if (newW == 0 || newH == 0) return;
+    /* 极端比例保护：放大超过 4 倍既没意义又吃 CPU */
+    if (newW > dw * 4) newW = dw * 4;
+    if (newH > dh * 4) newH = dh * 4;
 
-    size_t x0 = (dw - newW) / 2;
-    size_t y0 = (dh - newH) / 2;
-
-    /* 快路径：尺寸完全一致且无偏移 */
-    if (newW == sw && newH == sh && x0 == 0 && y0 == 0) {
+    /* 快路径：正好铺满且不镜像 —— 直接整行 memcpy */
+    if (!flip && newW == sw && newH == sh && newW == dw && newH == dh) {
         size_t want = sw * (size_t)bpp;
         size_t n = want < drow ? want : drow;
         for (size_t y = 0; y < sh; ++y) memcpy(dp + y * drow, sp + y * srow, n);
         return;
     }
 
-    uint64_t stepX = ((uint64_t)sw << 32) / newW;
-    uint64_t stepY = ((uint64_t)sh << 32) / newH;
+    const long ox = ((long)dw - (long)newW) / 2;
+    const long oy = ((long)dh - (long)newH) / 2;
 
-    for (size_t y = 0; y < newH; ++y) {
-        const uint8_t *s = sp + (size_t)(((uint64_t)y * stepY) >> 32) * srow;
-        uint8_t *d = dp + (y + y0) * drow + x0 * (size_t)bpp;
-        uint64_t fx = 0;
-        if (bpp == 1) {
-            for (size_t x = 0; x < newW; ++x, fx += stepX) d[x] = s[fx >> 32];
-        } else {
-            for (size_t x = 0; x < newW; ++x, fx += stepX) {
-                size_t sx = (size_t)(fx >> 32) * 2;
-                d[x * 2]     = s[sx];
-                d[x * 2 + 1] = s[sx + 1];
+    /* 裁剪到目标范围内（填充模式下 ox/oy 为负） */
+    long x0 = ox < 0 ? 0 : ox;
+    long y0 = oy < 0 ? 0 : oy;
+    long x1 = (ox + (long)newW) > (long)dw ? (long)dw : ox + (long)newW;
+    long y1 = (oy + (long)newH) > (long)dh ? (long)dh : oy + (long)newH;
+    if (x1 <= x0 || y1 <= y0) return;
+
+    const uint64_t stepX = ((uint64_t)sw << 32) / newW;
+    const uint64_t stepY = ((uint64_t)sh << 32) / newH;
+
+    for (long y = y0; y < y1; ++y) {
+        size_t sy = (size_t)(((uint64_t)(y - oy) * stepY) >> 32);
+        const uint8_t *s = sp + sy * srow;
+        uint8_t *d = dp + (size_t)y * drow + (size_t)x0 * (size_t)bpp;
+        size_t out = 0;
+        for (long x = x0; x < x1; ++x, ++out) {
+            size_t lx = (size_t)(x - ox);
+            if (flip) lx = newW - 1 - lx;
+            size_t sx = (size_t)(((uint64_t)lx * stepX) >> 32);
+            if (bpp == 1) {
+                d[out] = s[sx];
+            } else {
+                d[out * 2]     = s[sx * 2];
+                d[out * 2 + 1] = s[sx * 2 + 1];
             }
         }
     }

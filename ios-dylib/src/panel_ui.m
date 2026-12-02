@@ -27,7 +27,9 @@
 #import <Foundation/Foundation.h>
 #include <os/log.h>
 #include <mach/mach.h>
+#include <math.h>
 #include "panel_ui.h"
+#include "album_player.h"
 #include "audio_inject.h"
 #include "usb_direct.h"
 #include "vtb_decoder.h"
@@ -41,10 +43,14 @@ extern void lzkj_receive_set_paused(int p);
 /* rtc_hook.m */
 extern void lzkj_replacement_stats(long *replaced, long *passthrough, long *err);
 extern void lzkj_set_force_passthrough(int on);
+extern void lzkj_set_fill_mode(int on);
+extern int  lzkj_get_fill_mode(void);
+extern void lzkj_set_mirror(int on);
+extern int  lzkj_get_mirror(void);
 extern int  lzkj_get_force_passthrough(void);
 
 #define BALL_D    46.0
-#define PANEL_H  514.0
+#define PANEL_H  706.0
 #define PAD       14.0
 #define MARGIN    10.0
 
@@ -106,6 +112,17 @@ static double panel_mem_mb(void) {
 - (void)onReconnect;
 - (void)onRestoreCam;
 - (void)onDetect;
+- (void)onPickAlbum;
+- (void)onUseUsb;
+- (void)onRestart;
+- (void)onToggleLoop;
+- (void)onToggleDisplay;
+- (void)onToggleMirror;
+- (void)onToggleMute;
+- (void)onDuckChanged:(UISlider *)s;
+- (void)onToggleAudio;
+- (void)refreshAudioTitle;
+- (void)refreshSourceTitle;
 - (NSString *)stateText;
 - (UIColor *)stateColor;
 - (UIButton *)makeBtn:(NSString *)title action:(SEL)sel;
@@ -122,12 +139,21 @@ static double panel_mem_mb(void) {
     UILabel   *_note;
     UISegmentedControl *_seg;
     NSMutableArray<UIButton *> *_chanBtns;
+    UIButton  *_albumBtn;
+    UIButton  *_usbBtn;
     UIButton  *_pauseBtn;
+    UIButton  *_restartBtn;
+    UIButton  *_loopBtn;
+    UIButton  *_displayBtn;
+    UIButton  *_mirrorBtn;
+    UIButton  *_muteBtn;
     UIButton  *_reconnectBtn;
     UIButton  *_restoreBtn;
     UIButton  *_detectBtn;
     UIButton  *_audioBtn;
     UIButton  *_closeBtn;
+    UISlider  *_duckSlider;
+    UILabel   *_duckLabel;
     UILabel   *_stats;
     CGPoint    _anchor;
     CGPoint    _dragStart;
@@ -279,42 +305,86 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
         [_chanBtns addObject:b];
     }
 
-    /* 控制行 */
     CGFloat hw = (inner - 8.0) / 2.0;
-    _pauseBtn     = [self makeBtn:@"暂停接收" action:@selector(onPause)];
-    _pauseBtn.frame = CGRectMake(PAD, 186, hw, 40);
+
+    /* ---- 画面来源：相册（手机本地） / USB 推流（电脑） ---- */
+    _albumBtn = [self makeBtn:@"相册" action:@selector(onPickAlbum)];
+    _albumBtn.frame = CGRectMake(PAD, 186, hw, 40);
+    [_panel addSubview:_albumBtn];
+
+    _usbBtn = [self makeBtn:@"USB 推流" action:@selector(onUseUsb)];
+    _usbBtn.frame = CGRectMake(PAD + hw + 8.0, 186, hw, 40);
+    [_panel addSubview:_usbBtn];
+
+    /* ---- 两列控制网格（照四海 LiveCam） ---- */
+    _pauseBtn = [self makeBtn:@"暂停播放" action:@selector(onPause)];
+    _pauseBtn.frame = CGRectMake(PAD, 234, hw, 40);
     [_panel addSubview:_pauseBtn];
 
-    _reconnectBtn = [self makeBtn:@"重新连接" action:@selector(onReconnect)];
-    _reconnectBtn.frame = CGRectMake(PAD + hw + 8.0, 186, hw, 40);
-    [_panel addSubview:_reconnectBtn];
+    _restartBtn = [self makeBtn:@"从头播放" action:@selector(onRestart)];
+    _restartBtn.frame = CGRectMake(PAD + hw + 8.0, 234, hw, 40);
+    [_panel addSubview:_restartBtn];
 
-    _restoreBtn   = [self makeBtn:@"恢复真实相机" action:@selector(onRestoreCam)];
-    _restoreBtn.frame = CGRectMake(PAD, 234, hw, 40);
-    [_panel addSubview:_restoreBtn];
+    _loopBtn = [self makeBtn:@"循环: 开" action:@selector(onToggleLoop)];
+    _loopBtn.frame = CGRectMake(PAD, 282, hw, 40);
+    [_panel addSubview:_loopBtn];
 
-    _detectBtn    = [self makeBtn:@"检测" action:@selector(onDetect)];
-    _detectBtn.frame = CGRectMake(PAD + hw + 8.0, 234, hw, 40);
-    [_panel addSubview:_detectBtn];
+    _displayBtn = [self makeBtn:@"显示: 完整" action:@selector(onToggleDisplay)];
+    _displayBtn.frame = CGRectMake(PAD + hw + 8.0, 282, hw, 40);
+    [_panel addSubview:_displayBtn];
 
-    /* 声音来源：USB（素材） / 真麦克风 —— 和视频的「恢复真实相机」一个思路 */
-    _audioBtn = [self makeBtn:@"声音：USB（素材）" action:@selector(onToggleAudio)];
-    _audioBtn.frame = CGRectMake(PAD, 282, inner, 40);
+    _mirrorBtn = [self makeBtn:@"镜像: 关" action:@selector(onToggleMirror)];
+    _mirrorBtn.frame = CGRectMake(PAD, 330, hw, 40);
+    [_panel addSubview:_mirrorBtn];
+
+    _muteBtn = [self makeBtn:@"静音: 关" action:@selector(onToggleMute)];
+    _muteBtn.frame = CGRectMake(PAD + hw + 8.0, 330, hw, 40);
+    [_panel addSubview:_muteBtn];
+
+    _audioBtn = [self makeBtn:@"声音: 仅素材" action:@selector(onToggleAudio)];
+    _audioBtn.frame = CGRectMake(PAD, 378, hw, 40);
     [_panel addSubview:_audioBtn];
 
-    /* 统计块 */
-    _stats = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 332, inner, 118)];
+    _detectBtn = [self makeBtn:@"检测" action:@selector(onDetect)];
+    _detectBtn.frame = CGRectMake(PAD + hw + 8.0, 378, hw, 40);
+    [_panel addSubview:_detectBtn];
+
+    _reconnectBtn = [self makeBtn:@"重新连接" action:@selector(onReconnect)];
+    _reconnectBtn.frame = CGRectMake(PAD, 426, hw, 40);
+    [_panel addSubview:_reconnectBtn];
+
+    _restoreBtn = [self makeBtn:@"恢复真实相机" action:@selector(onRestoreCam)];
+    _restoreBtn.frame = CGRectMake(PAD + hw + 8.0, 426, hw, 40);
+    [_panel addSubview:_restoreBtn];
+
+    /* ---- 人声闪避强度（仅「素材+麦克风」模式生效） ---- */
+    _duckLabel = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 474, 86, 34)];
+    _duckLabel.text = @"闪避 10%";
+    _duckLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    _duckLabel.textColor = clr(0.42, 1.0);
+    [_panel addSubview:_duckLabel];
+
+    _duckSlider = [[UISlider alloc] initWithFrame:CGRectMake(PAD + 92, 474, inner - 92, 34)];
+    _duckSlider.minimumValue = 0;
+    _duckSlider.maximumValue = 100;
+    _duckSlider.value = (float)lzkj_audio_get_duck_pct();
+    _duckSlider.minimumTrackTintColor = [UIColor colorWithRed:0.24 green:0.51 blue:0.96 alpha:1.0];
+    [_duckSlider addTarget:self action:@selector(onDuckChanged:) forControlEvents:UIControlEventValueChanged];
+    [_panel addSubview:_duckSlider];
+
+    /* ---- 统计块 ---- */
+    _stats = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 516, inner, 122)];
     _stats.numberOfLines = 0;
     _stats.backgroundColor = clr(0.965, 1.0);
     _stats.layer.cornerRadius = 10.0;
     _stats.clipsToBounds = YES;
     _stats.textColor = clr(0.22, 1.0);
-    _stats.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    _stats.font = [UIFont monospacedDigitSystemFontOfSize:10.0 weight:UIFontWeightRegular];
     _stats.text = @"  统计加载中…";
     [_panel addSubview:_stats];
 
     _closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    _closeBtn.frame = CGRectMake(PAD, 460, inner, 40);
+    _closeBtn.frame = CGRectMake(PAD, 648, inner, 40);
     [_closeBtn setTitle:@"关闭面板" forState:UIControlStateNormal];
     _closeBtn.titleLabel.font = [UIFont systemFontOfSize:14];
     _closeBtn.backgroundColor = [UIColor colorWithRed:0.94 green:0.28 blue:0.34 alpha:1.0];
@@ -417,10 +487,16 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
 }
 
 - (void)onPause {
-    int p = !lzkj_receive_is_paused();
-    lzkj_receive_set_paused(p);
-    [_pauseBtn setTitle:(p ? @"继续接收" : @"暂停接收") forState:UIControlStateNormal];
-    _pauseBtn.backgroundColor = p ? [UIColor colorWithRed:1.0 green:0.82 blue:0.35 alpha:1.0] : clr(0.945, 1.0);
+    if (lzkj_album_active()) {
+        /* 本地播放：暂停/继续解码，画面停在最后一帧 */
+        lzkj_album_toggle();
+        _note.text = lzkj_album_playing() ? @"继续播放" : @"已暂停（画面停在当前帧）";
+    } else {
+        int p = !lzkj_receive_is_paused();
+        lzkj_receive_set_paused(p);
+        _note.text = p ? @"已暂停接收 USB 帧（画面停在当前帧）" : @"已恢复接收";
+    }
+    [self refreshSourceTitle];
     [self tick];
 }
 
@@ -440,6 +516,7 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
 - (void)onRestoreCam {
     int on = !lzkj_get_force_passthrough();
     lzkj_set_force_passthrough(on);
+    if (on && lzkj_album_active()) lzkj_album_stop();   /* 还原真机前先停本地播放 */
     [_restoreBtn setTitle:(on ? @"恢复 USB 画面" : @"恢复真实相机") forState:UIControlStateNormal];
     _restoreBtn.backgroundColor = on ? [UIColor colorWithRed:1.0 green:0.82 blue:0.35 alpha:1.0] : clr(0.945, 1.0);
     [self tick];
@@ -469,28 +546,134 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     });
 }
 
-/* ---------- 声音来源切换 ---------- */
+/* ---------- 画面来源 ---------- */
+- (void)onPickAlbum {
+    if (!lzkj_album_pick()) {
+        _note.text = @"打不开相册选择器";
+        return;
+    }
+    _note.text = @"已打开相册\n选一个视频，选完自动开始播放并接管相机";
+}
+
+- (void)onUseUsb {
+    if (lzkj_album_active()) {
+        lzkj_album_stop();
+        _note.text = @"已停止本地播放\n切到 USB 推流，等电脑端开始推流";
+    } else {
+        _note.text = @"当前就是 USB 推流\n在电脑端点「一键推流」";
+    }
+    [self tick];
+}
+
+- (void)onRestart {
+    lzkj_album_restart();
+    _note.text = @"已从头播放";
+}
+
+- (void)onToggleLoop {
+    int on = !lzkj_album_get_loop();
+    lzkj_album_set_loop(on);
+    [_loopBtn setTitle:(on ? @"循环: 开" : @"循环: 关") forState:UIControlStateNormal];
+    _note.text = on ? @"播放到结尾自动从头再来" : @"播放到结尾停在最后一帧";
+}
+
+- (void)onToggleDisplay {
+    int fill = !lzkj_get_fill_mode();
+    lzkj_set_fill_mode(fill);
+    [_displayBtn setTitle:(fill ? @"显示: 填充" : @"显示: 完整") forState:UIControlStateNormal];
+    _displayBtn.backgroundColor = fill
+        ? [UIColor colorWithRed:0.24 green:0.51 blue:0.96 alpha:1.0] : clr(0.945, 1.0);
+    [_displayBtn setTitleColor:(fill ? [UIColor whiteColor] : clr(0.45, 1.0))
+                      forState:UIControlStateNormal];
+    _note.text = fill ? @"填充：等比放大铺满屏幕，超出部分裁掉"
+                      : @"完整：等比缩放到屏幕内，空的地方留黑边";
+}
+
+- (void)onToggleMirror {
+    int on = !lzkj_get_mirror();
+    lzkj_set_mirror(on);
+    [_mirrorBtn setTitle:(on ? @"镜像: 开" : @"镜像: 关") forState:UIControlStateNormal];
+    _mirrorBtn.backgroundColor = on
+        ? [UIColor colorWithRed:0.24 green:0.51 blue:0.96 alpha:1.0] : clr(0.945, 1.0);
+    [_mirrorBtn setTitleColor:(on ? [UIColor whiteColor] : clr(0.45, 1.0))
+                     forState:UIControlStateNormal];
+    _note.text = on ? @"画面已左右镜像" : @"画面已恢复正常方向";
+}
+
+- (void)onToggleMute {
+    int on = !lzkj_audio_get_mute();
+    lzkj_audio_set_mute(on);
+    [_muteBtn setTitle:(on ? @"静音: 开" : @"静音: 关") forState:UIControlStateNormal];
+    _muteBtn.backgroundColor = on
+        ? [UIColor colorWithRed:1.0 green:0.72 blue:0.30 alpha:1.0] : clr(0.945, 1.0);
+    [_muteBtn setTitleColor:(on ? [UIColor whiteColor] : clr(0.45, 1.0))
+                   forState:UIControlStateNormal];
+    _note.text = on ? @"素材已静音（麦克风不受影响）" : @"素材声音已恢复";
+}
+
+- (void)onDuckChanged:(UISlider *)sl {
+    int pct = (int)lroundf(sl.value);
+    lzkj_audio_set_duck_pct(pct);
+    _duckLabel.text = [NSString stringWithFormat:@"闪避 %d%%", pct];
+}
+
+/* ---------- 声音三档 ---------- */
 - (void)onToggleAudio {
-    int on = lzkj_audio_get_enabled() ? 0 : 1;
-    lzkj_audio_set_enabled(on);
+    int m = (lzkj_audio_get_mode() + 1) % 3;
+    lzkj_audio_set_mode(m);
     [self refreshAudioTitle];
-    _note.text = on
-        ? @"声音已切到 USB（电脑素材/电脑麦克风）\n没收到音频时会自动用真麦克风"
-        : @"声音已切回真麦克风\n电脑端「声音来源」选「不推声音」时也用真麦克风";
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+    [self refreshSourceTitle];
+
+    if (m == LZKJ_AUDIO_MODE_MIC) {
+        _note.text = @"声音：仅手机麦克风\n素材原声完全不进直播";
+    } else if (m == LZKJ_AUDIO_MODE_SRC) {
+        _note.text = @"声音：仅素材原声\n麦克风完全不进直播";
+    } else {
+        _note.text = [NSString stringWithFormat:
+                      @"声音：素材 + 麦克风\n你一说话，素材自动压到 %d%%（闪避）",
+                      lzkj_audio_get_duck_pct()];
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         self->_note.text = [NSString stringWithFormat:@"以下操作使用：DY 原有逻辑\n当前运行：%@", [self stateText]];
     });
 }
 
 - (void)refreshAudioTitle {
-    BOOL on = lzkj_audio_get_enabled() ? YES : NO;
-    [_audioBtn setTitle:(on ? @"声音：USB（素材）" : @"声音：真麦克风")
+    int m = lzkj_audio_get_mode();
+    NSString *t = (m == LZKJ_AUDIO_MODE_MIC) ? @"声音: 仅麦克风"
+                : (m == LZKJ_AUDIO_MODE_SRC) ? @"声音: 仅素材"
+                :                              @"声音: 混合+闪避";
+    [_audioBtn setTitle:t forState:UIControlStateNormal];
+
+    UIColor *bg = (m == LZKJ_AUDIO_MODE_MIC) ? clr(0.945, 1.0)
+                : (m == LZKJ_AUDIO_MODE_SRC) ? [UIColor colorWithRed:0.24 green:0.51 blue:0.96 alpha:1.0]
+                :                              [UIColor colorWithRed:0.42 green:0.32 blue:0.86 alpha:1.0];
+    _audioBtn.backgroundColor = bg;
+    [_audioBtn setTitleColor:(m == LZKJ_AUDIO_MODE_MIC ? clr(0.45, 1.0) : [UIColor whiteColor])
+                    forState:UIControlStateNormal];
+}
+
+- (void)refreshSourceTitle {
+    int album = lzkj_album_active();
+    int playing = lzkj_album_playing();
+
+    _albumBtn.backgroundColor = album
+        ? [UIColor colorWithRed:0.24 green:0.51 blue:0.96 alpha:1.0] : clr(0.945, 1.0);
+    [_albumBtn setTitleColor:(album ? [UIColor whiteColor] : clr(0.45, 1.0))
+                    forState:UIControlStateNormal];
+
+    _usbBtn.backgroundColor = album ? clr(0.945, 1.0)
+        : [UIColor colorWithRed:0.24 green:0.51 blue:0.96 alpha:1.0];
+    [_usbBtn setTitleColor:(album ? clr(0.45, 1.0) : [UIColor whiteColor])
+                  forState:UIControlStateNormal];
+
+    [_pauseBtn setTitle:(playing ? @"暂停播放" : (album ? @"继续播放" : @"暂停播放"))
                forState:UIControlStateNormal];
-    _audioBtn.backgroundColor = on
-        ? [UIColor colorWithRed:0.24 green:0.51 blue:0.96 alpha:1.0]
-        : [UIColor colorWithRed:0.945 green:0.945 blue:0.96 alpha:1.0];
-    [_audioBtn setTitleColor:(on ? [UIColor whiteColor] : [UIColor colorWithRed:0.45 green:0.45 blue:0.50 alpha:1.0])
+    _pauseBtn.backgroundColor = (!playing && album)
+        ? [UIColor colorWithRed:1.0 green:0.82 blue:0.35 alpha:1.0] : clr(0.945, 1.0);
+    [_pauseBtn setTitleColor:(!playing && album) ? [UIColor whiteColor] : clr(0.45, 1.0)
                     forState:UIControlStateNormal];
 }
 
@@ -502,6 +685,9 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     vtb_decoder_get_stats(&ds);
 
     if (lzkj_get_force_passthrough()) return @"真实相机";
+    if (lzkj_album_active()) {
+        return lzkj_album_playing() ? @"本地播放中" : @"本地已暂停";
+    }
     if (lzkj_receive_is_paused()) return @"已暂停接收";
     if (!us.running) return @"未监听";
     if (!us.connected) return @"等待 PC 连接";
@@ -550,19 +736,30 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
     lzkj_audio_stats_t as;
     lzkj_audio_get_stats(&as);
     NSString *audio_desc;
-    if (!as.enabled) {
-        audio_desc = @"真麦克风";
+    if (as.mode == LZKJ_AUDIO_MODE_MIC) {
+        audio_desc = @"仅麦克风";
     } else if (as.packets == 0) {
-        audio_desc = @"USB(无数据→真麦)";
+        audio_desc = (as.mode == LZKJ_AUDIO_MODE_MIX) ? @"混合(无素材)" : @"仅素材(无数据)";
     } else if (as.frames_out == 0) {
-        /* PC 在推音频，但我们一帧都没注入进去 → hook 没命中抖音的采集路径 */
-        audio_desc = @"USB(未接入→真麦)";
+        /* 有素材数据，但我们一帧都没注入进去 → hook 没命中抖音的采集路径 */
+        audio_desc = @"未接入→真麦";
     } else if (as.underrun > as.frames_out / 30) {
-        audio_desc = @"USB(断续)";
+        audio_desc = @"断续";
+    } else if (as.mute) {
+        audio_desc = @"素材已静音";
     } else {
-        audio_desc = (as.path == LZKJ_AUDIO_PATH_AUDIOUNIT) ? @"USB·AU"
-                   : (as.path == LZKJ_AUDIO_PATH_TAP)        ? @"USB·tap"
-                   :                                           @"USB";
+        audio_desc = (as.mode == LZKJ_AUDIO_MODE_MIX) ? @"混合+闪避" : @"仅素材";
+    }
+
+    /* 画面来源 */
+    lzkj_album_stats_t al;
+    lzkj_album_get_stats(&al);
+    NSString *src_desc;
+    if (al.active) {
+        src_desc = [NSString stringWithFormat:@"相册 %s (%@ %.1f/%.1fs)",
+                    al.name, al.playing ? @"播放中" : @"暂停", al.pos_sec, al.dur_sec];
+    } else {
+        src_desc = @"USB 推流(电脑)";
     }
 
     /* 音频通路诊断：抖音采集走得通没 */
@@ -612,13 +809,15 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
 
     NSString *res = (ds.width > 0) ? [NSString stringWithFormat:@"%dx%d", ds.width, ds.height] : @"--";
     _stats.text = [NSString stringWithFormat:
+        @"  来源 %@\n"
         @"  分辨率 %@    会话 %@\n"
         @"  接收 %llu 帧    解码 %llu 帧\n"
         @"  帧率 %.1f fps    丢 %llu\n"
         @"  错误 %llu    替换 %ld    透传 %ld\n"
-        @"  声音 %@    注入 %llu    欠载 %llu\n"
-        @"  音频通路 %@    AU %llu/采 %llu\n"
+        @"  声音 %@    素材增益 %d%%\n"
+        @"  注入 %llu 帧    欠载 %llu    通路 %@\n"
         @"  缓冲 %d 帧    内存 %.0f MB",
+        src_desc,
         res, (ds.session ? @"就绪" : @"--"),
         (unsigned long long)us.video_frames,
         (unsigned long long)ds.decoded,
@@ -627,11 +826,10 @@ static UIColor *clr(CGFloat v, CGFloat a) { return [UIColor colorWithWhite:v alp
         (unsigned long long)(ds.errors + rerr),
         rep, pass,
         audio_desc,
+        as.duck_gain_pct,
         (unsigned long long)as.frames_out,
         (unsigned long long)as.underrun,
         path_desc,
-        (unsigned long long)as.au_calls,
-        (unsigned long long)as.au_input,
         vcam_buffer_count(),
         panel_mem_mb()];
 }

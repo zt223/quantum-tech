@@ -40,6 +40,7 @@ target_link_libraries(lzkj_vcam PRIVATE
     "-framework QuartzCore"
     "-framework CoreGraphics"
     "-framework UIKit"
+    "-framework PhotosUI"
 )
 
 target_compile_options(lzkj_vcam PRIVATE

@@ -21,6 +21,7 @@
 #include "vcam_buffer.h"
 #include "panel_ui.h"
 #include "audio_inject.h"
+#include "album_player.h"
 
 extern void lzkj_hook_install(void);
 
@@ -101,8 +102,11 @@ void VCamLocalVideoV2LoadMarker(void) {
         /* 2. hook 安装 —— ObjC runtime 操作，此时一定 safe */
         lzkj_hook_install();
 
-        /* 2.5 音频注入 hook（AVAudioInputNode tap） */
+        /* 2.5 音频注入 hook（AudioUnitRender / tap） */
         lzkj_audio_init();
+
+        /* 2.6 本地播放（相册选视频 → 手机自己解码，不需要电脑） */
+        lzkj_album_init();
 
         /* 3. 手机端面板（参照四海）—— 延后 1s，等宿主 App 的 UI 起来再挂窗口 */
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
