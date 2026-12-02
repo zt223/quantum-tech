@@ -9,11 +9,42 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
+#include <sys/time.h>
 
 static volatile int  g_running  = 0;
 static pthread_t     g_thread  = NULL;
 static hjud_frame_cb_t g_cb    = NULL;
 static void         *g_userdata = NULL;
+
+static uint64_t now_us(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+}
+
+/* ===== 控制帧闭环：收到 HELLO 回 HELLO_ACK，收到 PING 回 PONG =====
+ * 原版 VCam receiver 必做这一步。此前自研 dylib 只解析不回复，
+ * 导致 PC 端 wait_for_hello_ack 超时 + 心跳 7s 无 PONG 反复重连。
+ * generation 必须与收到的帧一致（PC 端按 generation 校验）。
+ */
+static void reply_hello_ack(int cli, uint32_t generation) {
+    static const char ack_json[] =
+        "{\"accepted\":true,\"codec\":\"h264-annexb\",\"audio\":\"pcm_s16le\","
+        "\"width\":1080,\"height\":1920,\"fps\":30,\"max_video_bytes\":8388608}";
+    uint8_t out[64 + sizeof(ack_json)];
+    size_t n = hjud_build(out, sizeof(out), HJUD_HELLO_ACK, 0, generation, 0,
+                          now_us(), (const uint8_t *)ack_json, sizeof(ack_json) - 1);
+    if (n == 0) return;
+    ssize_t w = send(cli, out, n, 0);
+    if (w < 0) os_log(OS_LOG_DEFAULT, "[lzkj] send HELLO_ACK failed: %{public}s", strerror(errno));
+    else       os_log(OS_LOG_DEFAULT, "[lzkj] HELLO_ACK sent, gen=%u", generation);
+}
+
+static void reply_pong(int cli, uint32_t generation) {
+    uint8_t out[64];
+    size_t n = hjud_build(out, sizeof(out), HJUD_PONG, 0, generation, 0, now_us(), NULL, 0);
+    if (n) send(cli, out, n, 0);
+}
 
 static void *reader_thread(void *arg) {
     // 1) 创建 server socket
@@ -88,6 +119,12 @@ static void *reader_thread(void *arg) {
                     pending -= i;
                     if (pending < HJUD_HEADER_BYTES) break;
                     continue;
+                }
+                // 控制帧闭环 —— 必须在回调业务层之前回复
+                if (frame.type == HJUD_HELLO) {
+                    reply_hello_ack(cli, frame.generation);
+                } else if (frame.type == HJUD_PING) {
+                    reply_pong(cli, frame.generation);
                 }
                 if (g_cb) g_cb(&frame, g_userdata);
                 if (consumed > pending) { pending = 0; break; }
