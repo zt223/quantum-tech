@@ -22,8 +22,11 @@ int hjud_parse(const uint8_t *data, size_t len, hjud_frame_t *out, size_t *consu
 
     uint8_t t = data[5];
     // 只接受我们关心的类型
+    // ERROR(255) 也要收：四海 PC 端遇到内部异常会发 ERROR 帧，
+    // 若不在白名单里会被当成坏帧触发重新同步，把后续正常帧一起丢掉。
     if (t != HJUD_VIDEO && t != HJUD_AUDIO && t != HJUD_HELLO
-        && t != HJUD_PING && t != HJUD_HELLO_ACK && t != HJUD_PONG && t != HJUD_END) {
+        && t != HJUD_PING && t != HJUD_HELLO_ACK && t != HJUD_PONG && t != HJUD_END
+        && t != HJUD_ERROR) {
         return -4;
     }
 

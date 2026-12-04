@@ -39,17 +39,27 @@ static uint64_t now_us(void) {
  * 导致 PC 端 wait_for_hello_ack 超时 + 心跳 7s 无 PONG 反复重连。
  * generation 必须与收到的帧一致（PC 端按 generation 校验）。
  */
+/* 四海 PC 端 stable-sender.js 的握手验收条件（逐字段）：
+ *   payload.accepted === true
+ *   Number(payload.version) === 1          <- v41 之前缺这个，四海直接判
+ *                                             "VCAM USB 接收端版本或媒体格式不兼容"
+ *   payload.codec === "h264-annexb"         （或 audio-only 模式下 codec:"none"）
+ *   payload.media !== "audio-only"
+ *   payload.audio === "pcm_s16le"
+ * 只补 version + media，其余字段原样保留；四海不校验 ACK 的 generation/sequence。
+ */
 static void reply_hello_ack(int cli, uint32_t generation) {
     static const char ack_json[] =
-        "{\"accepted\":true,\"codec\":\"h264-annexb\",\"audio\":\"pcm_s16le\","
-        "\"width\":1080,\"height\":1920,\"fps\":30,\"max_video_bytes\":8388608}";
+        "{\"accepted\":true,\"version\":1,\"codec\":\"h264-annexb\",\"media\":\"video\","
+        "\"audio\":\"pcm_s16le\",\"width\":1080,\"height\":1920,\"fps\":30,"
+        "\"max_video_bytes\":8388608}";
     uint8_t out[64 + sizeof(ack_json)];
     size_t n = hjud_build(out, sizeof(out), HJUD_HELLO_ACK, 0, generation, 0,
                           now_us(), (const uint8_t *)ack_json, sizeof(ack_json) - 1);
     if (n == 0) return;
     ssize_t w = send(cli, out, n, 0);
     if (w < 0) os_log(OS_LOG_DEFAULT, "[lzkj] send HELLO_ACK failed: %{public}s", strerror(errno));
-    else       os_log(OS_LOG_DEFAULT, "[lzkj] HELLO_ACK sent, gen=%u", generation);
+    else       os_log(OS_LOG_DEFAULT, "[lzkj] HELLO_ACK sent (version=1), gen=%u", generation);
 }
 
 static void reply_pong(int cli, uint32_t generation) {
